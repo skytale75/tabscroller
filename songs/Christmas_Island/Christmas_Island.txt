@@ -1,0 +1,55 @@
+BPM: 64
+TRACK: Christmas_Island_up.mp3
+CC: christmasisland.jpg
+
+
+
+D           B7              E7                    A /
+Aloha Oy, Aloha Ay, Until we meet again…
+
+[Chorus]
+                      G     D   B7               E7
+How'dja like to spend Christmas   on Christmas Island?
+A                                                      D  A \
+How'dja like to spend the holiday away across the sea?
+                      G     D   B7               E7
+How'dja like to spend Christmas   on Christmas Island?
+A                                                     D      D7
+How'dja like to hang a stocking on a great big coconut tree?
+
+#: 0:47
+ 
+[Verse]
+G                     D                               B7
+How'd you like to stay up late like the islanders do?
+                          E7                              A          A7
+Wait for Santa to sail in with your presents in a canoe
+                  G     D     B7                 E7
+If you ever spend Christmas on Christmas Island
+              A                                            D   A \
+You will never stray for everyday your Christmas dreams come true
+
+#: 1:16
+ 
+[Chorus Instrumental]
+D7                                    G                     D
+-----------------------------------------------------------------------------		
+ B7                         E7                              A          A7
+-----------------------------------------------------------------------------		
+                  G     D     B7                 E7
+-----------------------------------------------------------------------------		
+              A                                            D   A \
+-----------------------------------------------------------------------------		
+
+ 
+[Bridge]
+D7                       G                    F
+How'd you like to stay up late like the islanders do?
+B7         E7                                     A       A7 \
+Wait for Santa to sail in with your presents in a canoe
+           G     D     B7                 E7
+If you ever spend Christmas on Christmas Island
+              A                                           D   A
+You will never stray for everyday your Christmas dreams come true
+
+

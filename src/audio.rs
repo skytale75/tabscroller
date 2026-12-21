@@ -1,7 +1,8 @@
-use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
+use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 use std::fs::File;
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 const EMBEDDED_TICK_WAV: &[u8] = include_bytes!("../tick.wav");
 const EMBEDDED_START_TICK_WAV: &[u8] = include_bytes!("../start_tick.wav");
@@ -168,10 +169,37 @@ impl AudioManager {
     }
 }
 
+/// Returns the total duration of an audio file if it can be decoded and reports its length.
+pub fn get_audio_duration(path: &Path) -> Option<Duration> {
+    let file = File::open(path).ok()?;
+    let decoder = Decoder::try_from(file).ok()?;
+    decoder.total_duration()
+}
+
+/// Returns the rounded duration in whole seconds for an audio file, if positive.
+pub fn get_audio_duration_seconds(path: &Path) -> Option<i32> {
+    let duration = get_audio_duration(path)?;
+    let secs = duration.as_secs_f64().round() as i32;
+    (secs > 0).then_some(secs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+
+    #[test]
+    fn test_audio_duration() {
+        assert_eq!(get_audio_duration_seconds(Path::new("Believe.mp3")), Some(339));
+        assert_eq!(get_audio_duration_seconds(Path::new("Free.mp3")), Some(229));
+        assert_eq!(
+            get_audio_duration_seconds(Path::new("Christmas_Island.mp3")),
+            Some(219)
+        );
+        assert_eq!(
+            get_audio_duration_seconds(Path::new("nonexistent.mp3")),
+            None
+        );
+    }
 
     #[test]
     fn test_embedded_and_loaded_sounds() {

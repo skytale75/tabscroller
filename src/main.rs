@@ -1,23 +1,37 @@
 mod audio;
+mod formatting;
 mod parser;
 
-use audio::AudioManager;
-use parser::{format_seconds_to_time, parse_song_content, parse_time_to_seconds, ScrollEvent};
+use audio::{get_audio_duration_seconds, AudioManager};
+use formatting::{
+    default_config_path, load_chord_color, load_formatting_sidecar, normalize_ranges,
+    rgba_channels_to_hex, save_chord_color, save_formatting_sidecar, FormatKind, FormatRange,
+};
+use parser::{
+    find_chord_line_byte_ranges, format_seconds_to_time, parse_song_content, parse_time_to_seconds,
+    ScrollEvent,
+};
 
 use gtk4::gdk;
 use gtk4::gio;
 use gtk4::glib;
+use gtk4::glib::translate::IntoGlib;
+use gtk4::pango;
 use gtk4::prelude::*;
 use gtk4::{
-    Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, CssProvider, DropDown,
-    Entry, EventControllerKey, FileDialog, FileFilter, HeaderBar, Label, Orientation, PositionType,
-    Scale, ScrolledWindow, Separator, TextBuffer, TextTag, TextView, WrapMode,
+    Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, ColorDialog,
+    ColorDialogButton, CssProvider, DropDown, Entry, EventControllerKey, FileDialog, FileFilter,
+    HeaderBar, Label, Orientation, PositionType, PropagationPhase, Scale, ScrolledWindow,
+    Separator, TextBuffer, TextIter, TextTag, TextView, ToggleButton, WrapMode,
 };
 use regex::Regex;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::OnceLock;
 use std::time::Duration;
+
+const DEFAULT_TOTAL_TIME_SECONDS: i32 = 180;
 
 #[derive(Clone)]
 pub struct Widgets {
@@ -25,8 +39,21 @@ pub struct Widgets {
     pub text_view: TextView,
     pub text_buffer: TextBuffer,
     pub font_tag: TextTag,
+    pub chord_tag: TextTag,
     pub bracket_tag: TextTag,
     pub brace_tag: TextTag,
+    pub bold_tag: TextTag,
+    pub italic_tag: TextTag,
+    pub underline_tag: TextTag,
+    pub bold_button: ToggleButton,
+    pub italic_button: ToggleButton,
+    pub underline_button: ToggleButton,
+    pub bold_active: Rc<Cell<bool>>,
+    pub italic_active: Rc<Cell<bool>>,
+    pub underline_active: Rc<Cell<bool>>,
+    pub is_syncing_format_ui: Rc<Cell<bool>>,
+    pub suppress_cursor_sync: Rc<Cell<bool>>,
+    pub is_loading_file: Rc<Cell<bool>>,
     pub start_stop_button: Button,
     pub pause_button: Button,
     pub rewind_button: Button,
@@ -39,7 +66,10 @@ pub struct Widgets {
     pub time_slider: Scale,
     pub mp3_check: CheckButton,
     pub mp3_path_entry: Entry,
+    pub image_path_entry: Entry,
     pub font_size_dropdown: DropDown,
+    pub is_updating_total_time: Rc<Cell<bool>>,
+    pub is_updating_mp3: Rc<Cell<bool>>,
 }
 
 pub struct AppState {
@@ -48,6 +78,7 @@ pub struct AppState {
     pub is_paused: bool,
     pub current_time_seconds: i32,
     pub total_time_seconds: i32,
+    pub has_explicit_time: bool,
     pub scroll_events: Vec<ScrollEvent>,
     pub audio: AudioManager,
     pub timer_source: Option<glib::SourceId>,
@@ -109,6 +140,16 @@ scale.song-slider slider {
 scale.song-slider slider:hover {
     background-color: #f5a97f;
 }
+
+togglebutton.format-btn {
+    min-width: 28px;
+    padding: 2px 6px;
+}
+
+togglebutton.format-btn:checked {
+    background-color: #89b4fa;
+    color: #1e1e2e;
+}
 ";
 
 fn main() -> glib::ExitCode {
@@ -144,10 +185,12 @@ fn build_ui(app: &Application) {
     let header_bar = HeaderBar::new();
     let open_btn = Button::builder().label("Open").tooltip_text("Open Song File (Ctrl+O)").build();
     let save_btn = Button::builder().label("Save").tooltip_text("Save File (Ctrl+S)").build();
+    let save_as_btn = Button::builder().label("Save As").tooltip_text("Save File As (Ctrl+Shift+S)").build();
     let header_reload_btn = Button::builder().label("Reload").tooltip_text("Reload File (Ctrl+R)").build();
 
     header_bar.pack_start(&open_btn);
     header_bar.pack_start(&save_btn);
+    header_bar.pack_start(&save_as_btn);
     header_bar.pack_start(&header_reload_btn);
     window.set_titlebar(Some(&header_bar));
 
@@ -165,7 +208,10 @@ fn build_ui(app: &Application) {
     let start_stop_button = Button::builder().label("Start/Stop").build();
     toolbar_box.append(&start_stop_button);
 
-    let pause_button = Button::builder().label("Pause").build();
+    let pause_button = Button::builder()
+        .label("Pause")
+        .tooltip_text("Pause / Resume (Ctrl+Space)")
+        .build();
     toolbar_box.append(&pause_button);
 
     let rewind_button = Button::builder().label("<< -10s").tooltip_text("Rewind 10 seconds").build();
@@ -198,6 +244,44 @@ fn build_ui(app: &Application) {
     let spacer = GtkBox::new(Orientation::Horizontal, 0);
     spacer.set_hexpand(true);
     toolbar_box.append(&spacer);
+
+    let initial_chord_color = load_chord_color(&default_config_path());
+    let chord_color_label = Label::new(Some("Chords:"));
+    toolbar_box.append(&chord_color_label);
+
+    let chord_color_dialog = ColorDialog::builder()
+        .title("Select Chord Line Color")
+        .with_alpha(false)
+        .build();
+    let chord_color_button = ColorDialogButton::new(Some(chord_color_dialog));
+    chord_color_button.set_tooltip_text(Some("Change color of chord lines"));
+    if let Ok(rgba) = gdk::RGBA::parse(&initial_chord_color) {
+        chord_color_button.set_rgba(&rgba);
+    }
+    toolbar_box.append(&chord_color_button);
+
+    let sep_fmt = Separator::new(Orientation::Vertical);
+    toolbar_box.append(&sep_fmt);
+
+    let make_format_btn = |markup: &str, tooltip: &str| {
+        let lbl = Label::new(None);
+        lbl.set_markup(markup);
+        let btn = ToggleButton::new();
+        btn.set_child(Some(&lbl));
+        btn.set_tooltip_text(Some(tooltip));
+        btn.set_focus_on_click(false);
+        btn.add_css_class("format-btn");
+        btn
+    };
+    let bold_button = make_format_btn("<b>B</b>", "Bold (Ctrl+B)");
+    let italic_button = make_format_btn("<i>I</i>", "Italic (Ctrl+I)");
+    let underline_button = make_format_btn("<u>U</u>", "Underline (Ctrl+U)");
+    toolbar_box.append(&bold_button);
+    toolbar_box.append(&italic_button);
+    toolbar_box.append(&underline_button);
+
+    let sep_size = Separator::new(Orientation::Vertical);
+    toolbar_box.append(&sep_size);
 
     let font_size_label = Label::new(Some("Text Size:"));
     toolbar_box.append(&font_size_label);
@@ -252,6 +336,13 @@ fn build_ui(app: &Application) {
         .build();
     tag_table.add(&font_tag);
 
+    let chord_tag = TextTag::builder()
+        .name("chord_line")
+        .family("monospace")
+        .foreground(&initial_chord_color)
+        .build();
+    tag_table.add(&chord_tag);
+
     let bracket_tag = TextTag::builder()
         .family("monospace")
         .foreground("#EBA0AC")
@@ -264,6 +355,24 @@ fn build_ui(app: &Application) {
         .foreground("#FAB387")
         .build();
     tag_table.add(&brace_tag);
+
+    let bold_tag = TextTag::builder()
+        .name("fmt_bold")
+        .weight(pango::Weight::Bold.into_glib())
+        .build();
+    tag_table.add(&bold_tag);
+
+    let italic_tag = TextTag::builder()
+        .name("fmt_italic")
+        .style(pango::Style::Italic)
+        .build();
+    tag_table.add(&italic_tag);
+
+    let underline_tag = TextTag::builder()
+        .name("fmt_underline")
+        .underline(pango::Underline::Single)
+        .build();
+    tag_table.add(&underline_tag);
 
     let text_view = TextView::builder()
         .buffer(&buffer)
@@ -284,35 +393,84 @@ fn build_ui(app: &Application) {
         .build();
     root_box.append(&scrolled_window);
 
-    // --- Bottom MP3 Toolbar ---
-    let mp3_box = GtkBox::new(Orientation::Horizontal, 6);
-    mp3_box.set_margin_start(8);
-    mp3_box.set_margin_end(8);
-    mp3_box.set_margin_top(6);
-    mp3_box.set_margin_bottom(6);
+    // --- Bottom Media & Image Toolbar ---
+    let bottom_box = GtkBox::new(Orientation::Horizontal, 6);
+    bottom_box.set_margin_start(8);
+    bottom_box.set_margin_end(8);
+    bottom_box.set_margin_top(6);
+    bottom_box.set_margin_bottom(6);
 
+    let media_split_box = GtkBox::new(Orientation::Horizontal, 8);
+    media_split_box.set_homogeneous(true);
+    media_split_box.set_hexpand(true);
+
+    let mp3_box = GtkBox::new(Orientation::Horizontal, 6);
     let mp3_check = CheckButton::builder().label("Play MP3").active(true).build();
     mp3_box.append(&mp3_check);
 
     let load_mp3_button = Button::builder().label("Load MP3").build();
     mp3_box.append(&load_mp3_button);
 
-    let mp3_path_entry = Entry::builder().placeholder_text("Path to MP3 file").hexpand(true).build();
+    let mp3_path_entry = Entry::builder()
+        .placeholder_text("Path to MP3 file")
+        .width_chars(10)
+        .hexpand(true)
+        .build();
     mp3_box.append(&mp3_path_entry);
+    media_split_box.append(&mp3_box);
+
+    let image_box = GtkBox::new(Orientation::Horizontal, 6);
+    let load_image_button = Button::builder()
+        .label("Load Image")
+        .tooltip_text("Select image file")
+        .build();
+    image_box.append(&load_image_button);
+
+    let image_path_entry = Entry::builder()
+        .placeholder_text("Path to image file")
+        .width_chars(10)
+        .hexpand(true)
+        .build();
+    image_box.append(&image_path_entry);
+
+    let open_image_button = Button::builder()
+        .label("Open Image")
+        .tooltip_text("Open image with default viewer")
+        .build();
+    image_box.append(&open_image_button);
+    media_split_box.append(&image_box);
+
+    bottom_box.append(&media_split_box);
 
     let reload_button = Button::builder().label("Reload").build();
-    mp3_box.append(&reload_button);
+    bottom_box.append(&reload_button);
 
-    root_box.append(&mp3_box);
+    root_box.append(&bottom_box);
 
     // 5. App State and Widgets
+    let is_updating_total_time = Rc::new(Cell::new(false));
+    let is_updating_mp3 = Rc::new(Cell::new(false));
+
     let widgets = Widgets {
         window: window.clone(),
         text_view: text_view.clone(),
         text_buffer: buffer.clone(),
         font_tag,
+        chord_tag,
         bracket_tag,
         brace_tag,
+        bold_tag,
+        italic_tag,
+        underline_tag,
+        bold_button: bold_button.clone(),
+        italic_button: italic_button.clone(),
+        underline_button: underline_button.clone(),
+        bold_active: Rc::new(Cell::new(false)),
+        italic_active: Rc::new(Cell::new(false)),
+        underline_active: Rc::new(Cell::new(false)),
+        is_syncing_format_ui: Rc::new(Cell::new(false)),
+        suppress_cursor_sync: Rc::new(Cell::new(false)),
+        is_loading_file: Rc::new(Cell::new(false)),
         start_stop_button: start_stop_button.clone(),
         pause_button: pause_button.clone(),
         rewind_button: rewind_button.clone(),
@@ -325,7 +483,10 @@ fn build_ui(app: &Application) {
         time_slider: time_slider.clone(),
         mp3_check: mp3_check.clone(),
         mp3_path_entry: mp3_path_entry.clone(),
+        image_path_entry: image_path_entry.clone(),
         font_size_dropdown: font_size_dropdown.clone(),
+        is_updating_total_time,
+        is_updating_mp3,
     };
 
     let state = Rc::new(RefCell::new(AppState {
@@ -333,7 +494,8 @@ fn build_ui(app: &Application) {
         is_running: false,
         is_paused: false,
         current_time_seconds: 0,
-        total_time_seconds: 180,
+        total_time_seconds: DEFAULT_TOTAL_TIME_SECONDS,
+        has_explicit_time: false,
         scroll_events: Vec::new(),
         audio: AudioManager::new(),
         timer_source: None,
@@ -400,9 +562,21 @@ fn build_ui(app: &Application) {
     let state_tt = state.clone();
     let wid_tt = widgets.clone();
     total_time_entry.connect_changed(move |entry| {
-        let sec = parse_time_to_seconds(&entry.text());
+        if wid_tt.is_updating_total_time.get() {
+            return;
+        }
+        let text = entry.text();
+        if text.trim().is_empty() {
+            state_tt.borrow_mut().has_explicit_time = false;
+            return;
+        }
+        let sec = parse_time_to_seconds(&text);
         if sec > 0 {
-            state_tt.borrow_mut().total_time_seconds = sec;
+            {
+                let mut state = state_tt.borrow_mut();
+                state.total_time_seconds = sec;
+                state.has_explicit_time = true;
+            }
             wid_tt.time_slider.set_range(0.0, sec as f64);
         }
     });
@@ -417,6 +591,32 @@ fn build_ui(app: &Application) {
             println!("Metronome disabled.");
         }
     });
+
+    // Chord line color picker
+    let wid_cc = widgets.clone();
+    chord_color_button.connect_rgba_notify(move |btn| {
+        let rgba = btn.rgba();
+        let hex = rgba_channels_to_hex(rgba.red(), rgba.green(), rgba.blue());
+        wid_cc.chord_tag.set_property("foreground", &hex);
+        if let Err(e) = save_chord_color(&default_config_path(), &hex) {
+            eprintln!("Error saving chord color config: {}", e);
+        }
+    });
+
+    // Formatting toolbar buttons (B / I / U)
+    for (btn, kind) in [
+        (&bold_button, FormatKind::Bold),
+        (&italic_button, FormatKind::Italic),
+        (&underline_button, FormatKind::Underline),
+    ] {
+        let wid_fmt = widgets.clone();
+        btn.connect_toggled(move |_| {
+            if wid_fmt.is_syncing_format_ui.get() {
+                return;
+            }
+            toggle_format(&wid_fmt, kind);
+        });
+    }
 
     // Font size dropdown
     let wid_font = widgets.clone();
@@ -447,6 +647,13 @@ fn build_ui(app: &Application) {
         save_file(&state_save, &wid_save);
     });
 
+    // Save file as
+    let state_save_as = state.clone();
+    let wid_save_as = widgets.clone();
+    save_as_btn.connect_clicked(move |_| {
+        save_file_as(&state_save_as, &wid_save_as);
+    });
+
     // Reload file
     let state_rel = state.clone();
     let wid_rel = widgets.clone();
@@ -469,31 +676,103 @@ fn build_ui(app: &Application) {
         load_mp3_dialog(&state_mp3, &wid_mp3);
     });
 
+    // Load Image
+    let wid_img = widgets.clone();
+    load_image_button.connect_clicked(move |_| {
+        load_image_dialog(&wid_img);
+    });
+
+    // Open Image via xdg-open
+    let state_open_img = state.clone();
+    let wid_open_img = widgets.clone();
+    open_image_button.connect_clicked(move |_| {
+        open_image_with_xdg(&state_open_img, &wid_open_img);
+    });
+
     // MP3 path manual entry change
     let state_path = state.clone();
+    let wid_path = widgets.clone();
     mp3_path_entry.connect_changed(move |entry| {
-        let text = entry.text().trim().to_string();
-        if text.is_empty() {
-            state_path.borrow_mut().audio.set_mp3_path(None);
-        } else {
-            state_path.borrow_mut().audio.set_mp3_path(Some(PathBuf::from(text)));
+        if wid_path.is_updating_mp3.get() {
+            return;
         }
+        let text = entry.text().trim().to_string();
+        let mp3_path = (!text.is_empty()).then(|| PathBuf::from(text));
+        apply_mp3_path_change(mp3_path, &state_path, &wid_path);
     });
 
     // Syntax highlighting on text change (with reentrancy protection)
+    // and applying active typing styles (B/I/U) to newly inserted text.
+    let pending_insert: Rc<Cell<Option<(i32, i32)>>> = Rc::new(Cell::new(None));
+    let pending_ins_before = pending_insert.clone();
+    let wid_ins_before = widgets.clone();
+    buffer.connect_insert_text(move |_buf, loc, text| {
+        if wid_ins_before.is_loading_file.get() {
+            pending_ins_before.set(None);
+            return;
+        }
+        let char_len = text.chars().count() as i32;
+        if char_len > 0 {
+            wid_ins_before.suppress_cursor_sync.set(true);
+            pending_ins_before.set(Some((loc.offset(), char_len)));
+        }
+    });
+
     let is_highlighting = Rc::new(Cell::new(false));
     let is_high = is_highlighting.clone();
     let wid_hl = widgets.clone();
-    buffer.connect_changed(move |_| {
+    let pending_ins_after = pending_insert.clone();
+    buffer.connect_changed(move |buf| {
         if is_high.get() {
             return;
         }
         is_high.set(true);
         apply_syntax_highlighting(&wid_hl);
+        if let Some((start_off, char_len)) = pending_ins_after.take() {
+            let max_off = buf.char_count();
+            let s = start_off.clamp(0, max_off);
+            let e = start_off.saturating_add(char_len).clamp(0, max_off);
+            if s < e {
+                let start_iter = buf.iter_at_offset(s);
+                let end_iter = buf.iter_at_offset(e);
+                apply_active_format_to_range(&wid_hl, &start_iter, &end_iter);
+            }
+            wid_hl.suppress_cursor_sync.set(false);
+        }
         is_high.set(false);
     });
 
-    // Keyboard shortcuts (Ctrl+S for save, Ctrl+O for open, Ctrl+R for reload, Left/Right arrow for rewind/forward)
+    // Sync formatting state & toolbar buttons when moving cursor or changing selection
+    let wid_cur = widgets.clone();
+    buffer.connect_notify_local(Some("cursor-position"), move |_, _| {
+        sync_format_state_from_cursor(&wid_cur);
+    });
+
+    // Text view formatting shortcuts (Capture phase so Ctrl+B/I/U override built-in TextView bindings)
+    let wid_tv_key = widgets.clone();
+    let tv_key_controller = EventControllerKey::new();
+    tv_key_controller.set_propagation_phase(PropagationPhase::Capture);
+    tv_key_controller.connect_key_pressed(move |_ctrl, keyval, _keycode, modifier| {
+        let ctrl_only = modifier.contains(gdk::ModifierType::CONTROL_MASK)
+            && !modifier.contains(gdk::ModifierType::ALT_MASK)
+            && !modifier.contains(gdk::ModifierType::SHIFT_MASK);
+        if ctrl_only {
+            if keyval == gdk::Key::b || keyval == gdk::Key::B {
+                toggle_format(&wid_tv_key, FormatKind::Bold);
+                return glib::Propagation::Stop;
+            } else if keyval == gdk::Key::i || keyval == gdk::Key::I {
+                toggle_format(&wid_tv_key, FormatKind::Italic);
+                return glib::Propagation::Stop;
+            } else if keyval == gdk::Key::u || keyval == gdk::Key::U {
+                toggle_format(&wid_tv_key, FormatKind::Underline);
+                return glib::Propagation::Stop;
+            }
+        }
+        glib::Propagation::Proceed
+    });
+    text_view.add_controller(tv_key_controller);
+
+    // Keyboard shortcuts (Ctrl+S for save, Ctrl+Shift+S for save as, Ctrl+O for open, Ctrl+R for reload, Left/Right arrow for rewind/forward)
     let state_key = state.clone();
     let wid_key = widgets.clone();
     let upd_key = is_updating_slider.clone();
@@ -501,7 +780,11 @@ fn build_ui(app: &Application) {
     key_controller.connect_key_pressed(move |_ctrl, keyval, _keycode, modifier| {
         if modifier.contains(gdk::ModifierType::CONTROL_MASK) {
             if keyval == gdk::Key::s || keyval == gdk::Key::S {
-                save_file(&state_key, &wid_key);
+                if modifier.contains(gdk::ModifierType::SHIFT_MASK) {
+                    save_file_as(&state_key, &wid_key);
+                } else {
+                    save_file(&state_key, &wid_key);
+                }
                 return glib::Propagation::Stop;
             } else if keyval == gdk::Key::o || keyval == gdk::Key::O {
                 open_file(&state_key, &wid_key, &upd_key);
@@ -523,6 +806,25 @@ fn build_ui(app: &Application) {
         glib::Propagation::Proceed
     });
     window.add_controller(key_controller);
+
+    // Pause/Resume shortcut (Capture phase so Ctrl+Space works even while editing text)
+    let state_pause_key = state.clone();
+    let wid_pause_key = widgets.clone();
+    let upd_pause_key = is_updating_slider.clone();
+    let pause_key_controller = EventControllerKey::new();
+    pause_key_controller.set_propagation_phase(PropagationPhase::Capture);
+    pause_key_controller.connect_key_pressed(move |_ctrl, keyval, _keycode, modifier| {
+        let ctrl_only = modifier.contains(gdk::ModifierType::CONTROL_MASK)
+            && !modifier.contains(gdk::ModifierType::SUPER_MASK)
+            && !modifier.contains(gdk::ModifierType::ALT_MASK)
+            && !modifier.contains(gdk::ModifierType::SHIFT_MASK);
+        if ctrl_only && keyval == gdk::Key::space {
+            pause_resume(&state_pause_key, &wid_pause_key, &upd_pause_key);
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    window.add_controller(pause_key_controller);
 
     // Initial startup file: check play.txt in app dir, current directory, or next to binary
     let startup_files = [
@@ -548,11 +850,165 @@ fn build_ui(app: &Application) {
     window.present();
 }
 
+fn format_parts(widgets: &Widgets, kind: FormatKind) -> (&TextTag, &ToggleButton, &Rc<Cell<bool>>) {
+    match kind {
+        FormatKind::Bold => (&widgets.bold_tag, &widgets.bold_button, &widgets.bold_active),
+        FormatKind::Italic => (
+            &widgets.italic_tag,
+            &widgets.italic_button,
+            &widgets.italic_active,
+        ),
+        FormatKind::Underline => (
+            &widgets.underline_tag,
+            &widgets.underline_button,
+            &widgets.underline_active,
+        ),
+    }
+}
+
+fn range_fully_has_tag(start: &TextIter, end: &TextIter, tag: &TextTag) -> bool {
+    if !start.has_tag(tag) {
+        return false;
+    }
+    let mut iter = *start;
+    if iter.forward_to_tag_toggle(Some(tag)) {
+        iter.offset() >= end.offset()
+    } else {
+        true
+    }
+}
+
+fn set_format_active(widgets: &Widgets, kind: FormatKind, active: bool) {
+    let (_tag, button, cell) = format_parts(widgets, kind);
+    cell.set(active);
+    if button.is_active() != active {
+        widgets.is_syncing_format_ui.set(true);
+        button.set_active(active);
+        widgets.is_syncing_format_ui.set(false);
+    }
+}
+
+fn toggle_format(widgets: &Widgets, kind: FormatKind) {
+    let buffer = &widgets.text_buffer;
+    let (tag, _button, cell) = format_parts(widgets, kind);
+
+    if let Some((start, end)) = buffer.selection_bounds() {
+        if start.offset() != end.offset() {
+            let currently_on = range_fully_has_tag(&start, &end, tag);
+            if currently_on {
+                buffer.remove_tag(tag, &start, &end);
+                set_format_active(widgets, kind, false);
+            } else {
+                buffer.apply_tag(tag, &start, &end);
+                set_format_active(widgets, kind, true);
+            }
+            return;
+        }
+    }
+
+    let next_active = !cell.get();
+    set_format_active(widgets, kind, next_active);
+}
+
+fn apply_active_format_to_range(widgets: &Widgets, start: &TextIter, end: &TextIter) {
+    let buffer = &widgets.text_buffer;
+    for kind in [FormatKind::Bold, FormatKind::Italic, FormatKind::Underline] {
+        let (tag, _button, cell) = format_parts(widgets, kind);
+        if cell.get() {
+            buffer.apply_tag(tag, start, end);
+        } else {
+            buffer.remove_tag(tag, start, end);
+        }
+    }
+}
+
+fn sync_format_state_from_cursor(widgets: &Widgets) {
+    if widgets.suppress_cursor_sync.get() || widgets.is_loading_file.get() {
+        return;
+    }
+    let buffer = &widgets.text_buffer;
+    let selection = buffer
+        .selection_bounds()
+        .filter(|(s, e)| s.offset() != e.offset());
+
+    for kind in [FormatKind::Bold, FormatKind::Italic, FormatKind::Underline] {
+        let (tag, _button, _cell) = format_parts(widgets, kind);
+        let active = match selection {
+            Some((ref start, ref end)) => range_fully_has_tag(start, end, tag),
+            None => {
+                let mut probe = buffer.iter_at_mark(&buffer.get_insert());
+                if probe.offset() > 0 {
+                    probe.backward_char();
+                }
+                probe.has_tag(tag)
+            }
+        };
+        set_format_active(widgets, kind, active);
+    }
+}
+
+fn collect_formatting_ranges(widgets: &Widgets) -> Vec<FormatRange> {
+    let buffer = &widgets.text_buffer;
+    let end_offset = buffer.end_iter().offset();
+    let mut ranges = Vec::new();
+
+    for kind in [FormatKind::Bold, FormatKind::Italic, FormatKind::Underline] {
+        let (tag, _button, _cell) = format_parts(widgets, kind);
+        let mut iter = buffer.start_iter();
+        loop {
+            if !iter.has_tag(tag) && !iter.forward_to_tag_toggle(Some(tag)) {
+                break;
+            }
+            let start = iter.offset();
+            if iter.forward_to_tag_toggle(Some(tag)) {
+                let end = iter.offset();
+                if end > start {
+                    ranges.push(FormatRange { kind, start, end });
+                }
+            } else {
+                if end_offset > start {
+                    ranges.push(FormatRange {
+                        kind,
+                        start,
+                        end: end_offset,
+                    });
+                }
+                break;
+            }
+            if iter.is_end() {
+                break;
+            }
+        }
+    }
+
+    normalize_ranges(ranges)
+}
+
+fn apply_formatting_ranges(widgets: &Widgets, ranges: &[FormatRange]) {
+    let buffer = &widgets.text_buffer;
+    let max_offset = buffer.char_count();
+    for r in ranges {
+        let start_off = r.start.clamp(0, max_offset);
+        let end_off = r.end.clamp(0, max_offset);
+        if start_off < end_off {
+            let (tag, _button, _cell) = format_parts(widgets, r.kind);
+            let start = buffer.iter_at_offset(start_off);
+            let end = buffer.iter_at_offset(end_off);
+            buffer.apply_tag(tag, &start, &end);
+        }
+    }
+}
+
 fn apply_syntax_highlighting(widgets: &Widgets) {
     let buffer = &widgets.text_buffer;
     let start_iter = buffer.start_iter();
     let end_iter = buffer.end_iter();
-    buffer.remove_all_tags(&start_iter, &end_iter);
+
+    // Only clear syntax tags so user bold/italic/underline formatting is preserved
+    buffer.remove_tag(&widgets.font_tag, &start_iter, &end_iter);
+    buffer.remove_tag(&widgets.chord_tag, &start_iter, &end_iter);
+    buffer.remove_tag(&widgets.bracket_tag, &start_iter, &end_iter);
+    buffer.remove_tag(&widgets.brace_tag, &start_iter, &end_iter);
 
     let text = buffer.text(&start_iter, &end_iter, false);
     if text.is_empty() {
@@ -575,7 +1031,17 @@ fn apply_syntax_highlighting(widgets: &Widgets) {
         byte_to_char.push(char_count);
     }
 
-    let bracket_re = Regex::new(r"\[.*?\]").unwrap();
+    // Highlight chord-only lines
+    for (s_byte, e_byte) in find_chord_line_byte_ranges(&text) {
+        let start_char = byte_to_char[s_byte] as i32;
+        let end_char = byte_to_char[e_byte] as i32;
+        let start = buffer.iter_at_offset(start_char);
+        let end = buffer.iter_at_offset(end_char);
+        buffer.apply_tag(&widgets.chord_tag, &start, &end);
+    }
+
+    static BRACKET_RE: OnceLock<Regex> = OnceLock::new();
+    let bracket_re = BRACKET_RE.get_or_init(|| Regex::new(r"\[.*?\]").unwrap());
     for m in bracket_re.find_iter(&text) {
         let start_char = byte_to_char[m.start()] as i32;
         let end_char = byte_to_char[m.end()] as i32;
@@ -584,7 +1050,8 @@ fn apply_syntax_highlighting(widgets: &Widgets) {
         buffer.apply_tag(&widgets.bracket_tag, &start, &end);
     }
 
-    let brace_re = Regex::new(r"\{.*?\}").unwrap();
+    static BRACE_RE: OnceLock<Regex> = OnceLock::new();
+    let brace_re = BRACE_RE.get_or_init(|| Regex::new(r"\{.*?\}").unwrap());
     for m in brace_re.find_iter(&text) {
         let start_char = byte_to_char[m.start()] as i32;
         let end_char = byte_to_char[m.end()] as i32;
@@ -927,6 +1394,61 @@ fn stop_all(
     widgets.text_view.scroll_to_iter(&mut iter, 0.0, true, 0.0, 0.0);
 }
 
+/// Updates the total song time in state, text entry, and scrubber slider without marking it as manually edited.
+fn set_total_time(total_seconds: i32, state_rc: &Rc<RefCell<AppState>>, widgets: &Widgets) {
+    let clamped = total_seconds.max(1);
+    state_rc.borrow_mut().total_time_seconds = clamped;
+    widgets.is_updating_total_time.set(true);
+    widgets
+        .total_time_entry
+        .set_text(&format_seconds_to_time(clamped));
+    widgets.is_updating_total_time.set(false);
+    widgets.time_slider.set_range(0.0, clamped as f64);
+}
+
+/// Resolves the total song time in seconds and whether it was explicitly specified by `TIME:`.
+/// Falls back to the audio file's duration when `TIME:` is absent, or 3 minutes otherwise.
+fn resolve_song_total_time(
+    parsed_total_time: Option<i32>,
+    track_path: Option<&Path>,
+) -> (i32, bool) {
+    if let Some(total_time) = parsed_total_time.filter(|&t| t > 0) {
+        return (total_time, true);
+    }
+    if let Some(mp3_path) = track_path {
+        if let Some(duration_secs) = get_audio_duration_seconds(mp3_path) {
+            return (duration_secs, false);
+        }
+    }
+    (DEFAULT_TOTAL_TIME_SECONDS, false)
+}
+
+/// Updates the active audio path and defaults total time to its duration when no explicit time is set.
+fn apply_mp3_path_change(
+    mp3_path: Option<PathBuf>,
+    state_rc: &Rc<RefCell<AppState>>,
+    widgets: &Widgets,
+) {
+    let has_explicit_time = {
+        let mut state = state_rc.borrow_mut();
+        state.audio.set_mp3_path(mp3_path.clone());
+        state.has_explicit_time
+    };
+    if has_explicit_time {
+        return;
+    }
+    match mp3_path.as_deref() {
+        Some(path) => {
+            if let Some(duration_secs) = get_audio_duration_seconds(path) {
+                set_total_time(duration_secs, state_rc, widgets);
+            }
+        }
+        None => {
+            set_total_time(DEFAULT_TOTAL_TIME_SECONDS, state_rc, widgets);
+        }
+    }
+}
+
 fn load_file_content(
     path: &Path,
     state_rc: &Rc<RefCell<AppState>>,
@@ -937,7 +1459,23 @@ fn load_file_content(
         Ok(content) => {
             stop_all(state_rc, widgets, is_updating_slider);
 
+            widgets.is_loading_file.set(true);
+            set_format_active(widgets, FormatKind::Bold, false);
+            set_format_active(widgets, FormatKind::Italic, false);
+            set_format_active(widgets, FormatKind::Underline, false);
+            let buf_start = widgets.text_buffer.start_iter();
+            let buf_end = widgets.text_buffer.end_iter();
+            widgets
+                .text_buffer
+                .remove_tag(&widgets.bold_tag, &buf_start, &buf_end);
+            widgets
+                .text_buffer
+                .remove_tag(&widgets.italic_tag, &buf_start, &buf_end);
+            widgets
+                .text_buffer
+                .remove_tag(&widgets.underline_tag, &buf_start, &buf_end);
             widgets.text_buffer.set_text(&content);
+            widgets.is_loading_file.set(false);
             state_rc.borrow_mut().current_file_path = Some(path.to_path_buf());
             let file_name = path
                 .file_name()
@@ -956,38 +1494,86 @@ fn load_file_content(
                 println!("BPM found in file and updated to: {}", bpm);
             }
 
-            if let Some(total_time) = parsed.total_time_seconds {
-                widgets
-                    .total_time_entry
-                    .set_text(&format_seconds_to_time(total_time));
-                state_rc.borrow_mut().total_time_seconds = total_time;
-                widgets.time_slider.set_range(0.0, total_time as f64);
+            let track_path = match parsed.track {
+                Some(ref track) if track.eq_ignore_ascii_case("none") => {
+                    println!("Track set to NONE. No MP3 will be loaded.");
+                    None
+                }
+                Some(ref track) => {
+                    let resolved = resolve_mp3_path(track, path.parent());
+                    println!("Loaded MP3 from track: {:?}", resolved);
+                    Some(resolved)
+                }
+                None => {
+                    println!("No TRACK specified in the file.");
+                    None
+                }
+            };
+
+            let (total_time, explicit_time) =
+                resolve_song_total_time(parsed.total_time_seconds, track_path.as_deref());
+            state_rc.borrow_mut().has_explicit_time = explicit_time;
+            set_total_time(total_time, state_rc, widgets);
+            if explicit_time {
                 println!("Total Time found in file and updated to: {}", total_time);
+            } else if track_path.is_some() && total_time != DEFAULT_TOTAL_TIME_SECONDS {
+                println!(
+                    "Total Time defaulted to audio file duration: {} ({})",
+                    total_time,
+                    format_seconds_to_time(total_time)
+                );
             }
 
-            if let Some(track) = parsed.track {
-                if track.eq_ignore_ascii_case("none") {
-                    println!("Track set to NONE. No MP3 will be loaded.");
-                    widgets.mp3_path_entry.set_text("");
-                    state_rc.borrow_mut().audio.set_mp3_path(None);
-                } else {
-                    let track_path = resolve_mp3_path(&track, path.parent());
+            widgets.is_updating_mp3.set(true);
+            match track_path {
+                Some(ref mp3_path) => {
                     widgets
                         .mp3_path_entry
-                        .set_text(&track_path.to_string_lossy());
+                        .set_text(&mp3_path.to_string_lossy());
                     state_rc
                         .borrow_mut()
                         .audio
-                        .set_mp3_path(Some(track_path.clone()));
-                    println!("Loaded MP3 from track: {:?}", track_path);
+                        .set_mp3_path(Some(mp3_path.clone()));
                 }
-            } else {
-                println!("No TRACK specified in the file.");
-                widgets.mp3_path_entry.set_text("");
-                state_rc.borrow_mut().audio.set_mp3_path(None);
+                None => {
+                    widgets.mp3_path_entry.set_text("");
+                    state_rc.borrow_mut().audio.set_mp3_path(None);
+                }
+            }
+            widgets.is_updating_mp3.set(false);
+
+            let image_path = match parsed.cc {
+                Some(ref cc) if cc.eq_ignore_ascii_case("none") => {
+                    println!("CC set to NONE. No image will be loaded.");
+                    None
+                }
+                Some(ref cc) => {
+                    let resolved = resolve_image_path(cc, path.parent());
+                    println!("Loaded image from CC: {:?}", resolved);
+                    Some(resolved)
+                }
+                None => None,
+            };
+
+            match image_path {
+                Some(ref img_path) => {
+                    widgets
+                        .image_path_entry
+                        .set_text(&img_path.to_string_lossy());
+                }
+                None => {
+                    widgets.image_path_entry.set_text("");
+                }
             }
 
             apply_syntax_highlighting(widgets);
+
+            let fmt_ranges = load_formatting_sidecar(path);
+            if !fmt_ranges.is_empty() {
+                apply_formatting_ranges(widgets, &fmt_ranges);
+                println!("Applied {} formatting ranges from sidecar.", fmt_ranges.len());
+            }
+            sync_format_state_from_cursor(widgets);
 
             // Re-parse scroll events for seeking
             let mut state = state_rc.borrow_mut();
@@ -1034,8 +1620,10 @@ fn get_app_dir() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-fn resolve_mp3_path(track: &str, song_dir: Option<&Path>) -> PathBuf {
-    let p = Path::new(track);
+/// Resolves a relative or absolute asset filename against the song directory, app directory,
+/// `songs` subdirectory, current working directory, and a user home subdirectory.
+fn resolve_asset_path(file_name: &str, song_dir: Option<&Path>, home_subdir: &str) -> PathBuf {
+    let p = Path::new(file_name);
     if p.is_absolute() && p.exists() {
         return p.to_path_buf();
     }
@@ -1061,9 +1649,9 @@ fn resolve_mp3_path(track: &str, song_dir: Option<&Path>) -> PathBuf {
         }
     }
     if let Some(home) = std::env::var_os("HOME") {
-        let in_music = Path::new(&home).join("Music").join(p);
-        if in_music.exists() {
-            return in_music;
+        let in_home_sub = Path::new(&home).join(home_subdir).join(p);
+        if in_home_sub.exists() {
+            return in_home_sub;
         }
     }
     if let Some(dir) = song_dir {
@@ -1071,6 +1659,15 @@ fn resolve_mp3_path(track: &str, song_dir: Option<&Path>) -> PathBuf {
     } else {
         p.to_path_buf()
     }
+}
+
+fn resolve_mp3_path(track: &str, song_dir: Option<&Path>) -> PathBuf {
+    resolve_asset_path(track, song_dir, "Music")
+}
+
+/// Resolves an image filename from a `CC:` line or entry box using the same default search locations.
+fn resolve_image_path(image: &str, song_dir: Option<&Path>) -> PathBuf {
+    resolve_asset_path(image, song_dir, "Pictures")
 }
 
 fn open_file(
@@ -1106,23 +1703,33 @@ fn open_file(
     });
 }
 
+fn write_buffer_to_file(widgets: &Widgets, path: &Path) -> bool {
+    let buffer = &widgets.text_buffer;
+    let content = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+    if let Err(e) = std::fs::write(path, content) {
+        eprintln!("Error saving file {:?}: {}", path, e);
+        false
+    } else {
+        let ranges = collect_formatting_ranges(widgets);
+        if let Err(e) = save_formatting_sidecar(path, &ranges) {
+            eprintln!("Error saving formatting sidecar for {:?}: {}", path, e);
+        }
+        println!("File saved: {:?}", path);
+        true
+    }
+}
+
 fn save_file(state_rc: &Rc<RefCell<AppState>>, widgets: &Widgets) {
     let current_path = state_rc.borrow().current_file_path.clone();
     if let Some(path) = current_path {
-        let buffer = &widgets.text_buffer;
-        let content = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
-        if let Err(e) = std::fs::write(&path, content) {
-            eprintln!("Error saving file {:?}: {}", path, e);
-        } else {
-            println!("File saved: {:?}", path);
-        }
+        write_buffer_to_file(widgets, &path);
     } else {
         save_file_as(state_rc, widgets);
     }
 }
 
 fn save_file_as(state_rc: &Rc<RefCell<AppState>>, widgets: &Widgets) {
-    let dialog = FileDialog::builder().title("Save Song").build();
+    let dialog = FileDialog::builder().title("Save Song As").build();
     let filter = FileFilter::new();
     filter.add_pattern("*.txt");
     filter.set_name(Some("Text Files (*.txt)"));
@@ -1130,26 +1737,33 @@ fn save_file_as(state_rc: &Rc<RefCell<AppState>>, widgets: &Widgets) {
     filters.append(&filter);
     dialog.set_filters(Some(&filters));
 
+    let current_path = state_rc.borrow().current_file_path.clone();
     let songs_dir = get_app_dir().join("songs");
-    let initial_dir = if songs_dir.exists() {
+    let default_dir = if songs_dir.exists() {
         songs_dir
     } else {
         get_app_dir()
     };
+    let initial_dir = current_path
+        .as_deref()
+        .and_then(|p| p.parent())
+        .filter(|p| p.exists())
+        .map(Path::to_path_buf)
+        .unwrap_or(default_dir);
+    let initial_name = current_path
+        .as_deref()
+        .and_then(|p| p.file_name())
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "untitled.txt".to_string());
     dialog.set_initial_folder(Some(&gio::File::for_path(&initial_dir)));
-    dialog.set_initial_name(Some("untitled.txt"));
+    dialog.set_initial_name(Some(&initial_name));
 
     let state_c = state_rc.clone();
     let wid_c = widgets.clone();
     dialog.save(Some(&widgets.window), gio::Cancellable::NONE, move |result| {
         if let Ok(file) = result {
             if let Some(path) = file.path() {
-                let buffer = &wid_c.text_buffer;
-                let content = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
-                if let Err(e) = std::fs::write(&path, content) {
-                    eprintln!("Error saving file {:?}: {}", path, e);
-                } else {
-                    println!("File saved: {:?}", path);
+                if write_buffer_to_file(&wid_c, &path) {
                     state_c.borrow_mut().current_file_path = Some(path.clone());
                     let file_name = path
                         .file_name()
@@ -1178,6 +1792,24 @@ fn reload(
     }
 }
 
+/// Returns the initial folder for media file dialogs, defaulting to the application directory.
+fn resolve_dialog_initial_folder(current_entry: &str) -> PathBuf {
+    let app_dir = get_app_dir();
+    let trimmed = current_entry.trim();
+    if !trimmed.is_empty() {
+        let p = Path::new(trimmed);
+        if p.exists() {
+            if p.is_dir() {
+                return p.to_path_buf();
+            }
+            if let Some(parent) = p.parent() {
+                return parent.to_path_buf();
+            }
+        }
+    }
+    app_dir
+}
+
 fn load_mp3_dialog(state_rc: &Rc<RefCell<AppState>>, widgets: &Widgets) {
     let dialog = FileDialog::builder().title("Select MP3 File").build();
     let filter = FileFilter::new();
@@ -1187,23 +1819,7 @@ fn load_mp3_dialog(state_rc: &Rc<RefCell<AppState>>, widgets: &Widgets) {
     filters.append(&filter);
     dialog.set_filters(Some(&filters));
 
-    let app_dir = get_app_dir();
-    let current_mp3_entry = widgets.mp3_path_entry.text().trim().to_string();
-    let initial_folder = if !current_mp3_entry.is_empty() {
-        let p = Path::new(&current_mp3_entry);
-        if p.exists() {
-            if p.is_dir() {
-                p.to_path_buf()
-            } else {
-                p.parent().map(|par| par.to_path_buf()).unwrap_or_else(|| app_dir.clone())
-            }
-        } else {
-            app_dir.clone()
-        }
-    } else {
-        app_dir.clone()
-    };
-
+    let initial_folder = resolve_dialog_initial_folder(&widgets.mp3_path_entry.text());
     dialog.set_initial_folder(Some(&gio::File::for_path(&initial_folder)));
 
     let state_c = state_rc.clone();
@@ -1211,12 +1827,82 @@ fn load_mp3_dialog(state_rc: &Rc<RefCell<AppState>>, widgets: &Widgets) {
     dialog.open(Some(&widgets.window), gio::Cancellable::NONE, move |result| {
         if let Ok(file) = result {
             if let Some(path) = file.path() {
+                wid_c.is_updating_mp3.set(true);
                 wid_c.mp3_path_entry.set_text(&path.to_string_lossy());
-                state_c.borrow_mut().audio.set_mp3_path(Some(path.clone()));
+                wid_c.is_updating_mp3.set(false);
+                apply_mp3_path_change(Some(path.clone()), &state_c, &wid_c);
                 println!("Loaded MP3: {:?}", path);
             }
         }
     });
+}
+
+/// Opens a file chooser dialog for selecting an image file, defaulting to the same location as MP3s.
+fn load_image_dialog(widgets: &Widgets) {
+    let dialog = FileDialog::builder().title("Select Image File").build();
+    let image_filter = FileFilter::new();
+    for pattern in [
+        "*.png", "*.PNG", "*.jpg", "*.JPG", "*.jpeg", "*.JPEG", "*.gif", "*.GIF", "*.bmp",
+        "*.BMP", "*.webp", "*.WEBP", "*.svg", "*.SVG",
+    ] {
+        image_filter.add_pattern(pattern);
+    }
+    image_filter.set_name(Some("Image Files"));
+
+    let all_filter = FileFilter::new();
+    all_filter.add_pattern("*");
+    all_filter.set_name(Some("All Files"));
+
+    let filters = gio::ListStore::new::<FileFilter>();
+    filters.append(&image_filter);
+    filters.append(&all_filter);
+    dialog.set_filters(Some(&filters));
+
+    let initial_folder = resolve_dialog_initial_folder(&widgets.image_path_entry.text());
+    dialog.set_initial_folder(Some(&gio::File::for_path(&initial_folder)));
+
+    let wid_c = widgets.clone();
+    dialog.open(Some(&widgets.window), gio::Cancellable::NONE, move |result| {
+        if let Ok(file) = result {
+            if let Some(path) = file.path() {
+                wid_c.image_path_entry.set_text(&path.to_string_lossy());
+                println!("Selected image: {:?}", path);
+            }
+        }
+    });
+}
+
+/// Launches the image specified in the image path entry with `xdg-open`.
+fn open_image_with_xdg(state_rc: &Rc<RefCell<AppState>>, widgets: &Widgets) {
+    let text = widgets.image_path_entry.text().trim().to_string();
+    if text.is_empty() {
+        println!("No image path specified.");
+        return;
+    }
+
+    let song_dir = state_rc
+        .borrow()
+        .current_file_path
+        .as_deref()
+        .and_then(|p| p.parent())
+        .map(Path::to_path_buf);
+    let resolved = resolve_image_path(&text, song_dir.as_deref());
+    if !resolved.exists() {
+        eprintln!("Image file not found: {:?}", resolved);
+        return;
+    }
+
+    match std::process::Command::new("xdg-open").arg(&resolved).spawn() {
+        Ok(mut child) => {
+            println!("Opening image with xdg-open: {:?}", resolved);
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(e) => {
+            eprintln!("Failed to launch xdg-open for {:?}: {}", resolved, e);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1235,6 +1921,42 @@ mod tests {
         let path = resolve_mp3_path("Free.mp3", None);
         assert!(path.exists());
         assert!(path.is_file());
+    }
+
+    #[test]
+    fn test_resolve_image_path_in_song_and_app_dir() {
+        let song_img = resolve_image_path("christmasisland.jpg", Some(Path::new("songs")));
+        assert!(song_img.exists());
+        assert!(song_img.is_file());
+
+        let root_img = resolve_image_path("Believe_b&d.png", Some(Path::new("songs")));
+        assert!(root_img.exists());
+        assert!(root_img.is_file());
+    }
+
+    #[test]
+    fn test_resolve_song_total_time_explicit_overrides_track() {
+        let track = Path::new("Free.mp3");
+        assert_eq!(resolve_song_total_time(Some(240), Some(track)), (240, true));
+    }
+
+    #[test]
+    fn test_resolve_song_total_time_defaults_to_track_duration() {
+        let track = Path::new("Christmas_Island.mp3");
+        assert_eq!(resolve_song_total_time(None, Some(track)), (219, false));
+    }
+
+    #[test]
+    fn test_resolve_song_total_time_falls_back_to_three_minutes() {
+        assert_eq!(resolve_song_total_time(None, None), (180, false));
+        assert_eq!(
+            resolve_song_total_time(None, Some(Path::new("nonexistent.mp3"))),
+            (180, false)
+        );
+        assert_eq!(
+            resolve_song_total_time(Some(0), Some(Path::new("Christmas_Island.mp3"))),
+            (219, false)
+        );
     }
 }
 
