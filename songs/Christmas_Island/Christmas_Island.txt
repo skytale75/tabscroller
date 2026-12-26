@@ -1,6 +1,6 @@
 BPM: 64
 TRACK: Christmas_Island_up.mp3
-CC: christmasisland.jpg
+CC: Christmas_Island.jpg
 
 
 

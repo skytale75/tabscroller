@@ -1,7 +1,7 @@
 TIME: 5:39
 BPM: 58
 TRACK: Believe.mp3
-CC: believe.jpg
+CC: Believe.jpg
 
 
 Capo 2

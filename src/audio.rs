@@ -13,6 +13,7 @@ pub struct AudioManager {
     tick_bytes: Option<Vec<u8>>,
     start_tick_bytes: Option<Vec<u8>>,
     current_mp3_path: Option<PathBuf>,
+    metronome_volume: f32,
 }
 
 impl AudioManager {
@@ -35,6 +36,7 @@ impl AudioManager {
             tick_bytes: None,
             start_tick_bytes: None,
             current_mp3_path: None,
+            metronome_volume: 1.0,
         };
         mgr.load_default_sounds();
         mgr
@@ -83,19 +85,36 @@ impl AudioManager {
         }
     }
 
-    pub fn play_tick(&self) {
-        if let (Some(sink), Some(bytes)) = (&self.device_sink, &self.tick_bytes) {
-            if let Ok(decoder) = Decoder::try_from(Cursor::new(bytes.clone())) {
-                sink.mixer().add(decoder);
+    pub fn set_metronome_volume(&mut self, volume: f32) {
+        if volume.is_finite() {
+            self.metronome_volume = volume.clamp(0.0, 1.0);
+        }
+    }
+
+    pub fn metronome_volume(&self) -> f32 {
+        self.metronome_volume
+    }
+
+    fn play_tick_bytes(&self, bytes: &[u8]) {
+        if self.metronome_volume <= 0.0 {
+            return;
+        }
+        if let Some(sink) = &self.device_sink {
+            if let Ok(decoder) = Decoder::try_from(Cursor::new(bytes.to_vec())) {
+                sink.mixer().add(decoder.amplify(self.metronome_volume));
             }
         }
     }
 
+    pub fn play_tick(&self) {
+        if let Some(bytes) = &self.tick_bytes {
+            self.play_tick_bytes(bytes);
+        }
+    }
+
     pub fn play_start_tick(&self) {
-        if let (Some(sink), Some(bytes)) = (&self.device_sink, &self.start_tick_bytes) {
-            if let Ok(decoder) = Decoder::try_from(Cursor::new(bytes.clone())) {
-                sink.mixer().add(decoder);
-            }
+        if let Some(bytes) = &self.start_tick_bytes {
+            self.play_tick_bytes(bytes);
         }
     }
 
@@ -167,6 +186,17 @@ impl AudioManager {
             }
         }
     }
+
+    pub fn mp3_position(&self) -> Duration {
+        self.player
+            .as_ref()
+            .map(|p| p.get_pos())
+            .unwrap_or(Duration::ZERO)
+    }
+
+    pub fn is_mp3_empty(&self) -> bool {
+        self.player.as_ref().map(|p| p.empty()).unwrap_or(true)
+    }
 }
 
 /// Returns the total duration of an audio file if it can be decoded and reports its length.
@@ -213,6 +243,24 @@ mod tests {
 
         let start_dec = Decoder::try_from(Cursor::new(EMBEDDED_START_TICK_WAV.to_vec()));
         assert!(start_dec.is_ok(), "Embedded start tick WAV must be decodable");
+    }
+
+    #[test]
+    fn test_metronome_volume_clamping() {
+        let mut mgr = AudioManager::new();
+        assert_eq!(mgr.metronome_volume(), 1.0);
+
+        mgr.set_metronome_volume(0.35);
+        assert!((mgr.metronome_volume() - 0.35).abs() < 1e-6);
+
+        mgr.set_metronome_volume(1.8);
+        assert_eq!(mgr.metronome_volume(), 1.0);
+
+        mgr.set_metronome_volume(-0.5);
+        assert_eq!(mgr.metronome_volume(), 0.0);
+
+        mgr.set_metronome_volume(f32::NAN);
+        assert_eq!(mgr.metronome_volume(), 0.0);
     }
 
     #[test]

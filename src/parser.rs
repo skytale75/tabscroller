@@ -42,12 +42,73 @@ pub fn format_seconds_to_time(seconds: i32) -> String {
     format!("{}:{:02}", mins, secs)
 }
 
+/// Strictly parses a 'M:SS' or 'SS' time string into non-negative seconds.
+pub fn parse_strict_time_to_seconds(time_str: &str) -> Option<i32> {
+    let s = time_str.trim();
+    if s.is_empty() {
+        return None;
+    }
+    match s.split_once(':') {
+        None => {
+            if !s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            s.parse::<i32>().ok()
+        }
+        Some((mins_str, secs_str)) => {
+            if secs_str.contains(':')
+                || mins_str.is_empty()
+                || secs_str.is_empty()
+                || !mins_str.bytes().all(|b| b.is_ascii_digit())
+                || !secs_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let mins = mins_str.parse::<i32>().ok()?;
+            let secs = secs_str.parse::<i32>().ok()?;
+            if secs >= 60 {
+                return None;
+            }
+            mins.checked_mul(60)?.checked_add(secs)
+        }
+    }
+}
+
+/// Validates loop start/end text inputs and returns `(start_seconds, end_seconds)`.
+/// An empty start defaults to `0`. If `max_seconds` is positive, `end` is clamped to it.
+pub fn parse_loop_bounds(
+    start_str: &str,
+    end_str: &str,
+    max_seconds: Option<i32>,
+) -> Result<(i32, i32), &'static str> {
+    let start = if start_str.trim().is_empty() {
+        0
+    } else {
+        parse_strict_time_to_seconds(start_str)
+            .ok_or("Invalid loop start time (use M:SS or SS)")?
+    };
+    let mut end = parse_strict_time_to_seconds(end_str)
+        .ok_or("Invalid loop end time (use M:SS or SS)")?;
+    if let Some(max) = max_seconds.filter(|&m| m > 0) {
+        if start >= max {
+            return Err("Loop start time must be before song end");
+        }
+        if end > max {
+            end = max;
+        }
+    }
+    if end <= start {
+        return Err("Loop end time must be after start time");
+    }
+    Ok((start, end))
+}
+
 /// Parses metadata and scroll markers from text content.
 pub fn parse_song_content(content: &str) -> ParsedSong {
-    let bpm_re = Regex::new(r"BPM:\s*(\d+)").unwrap();
-    let track_re = Regex::new(r"TRACK:\s*(.+)").unwrap();
+    let bpm_re = Regex::new(r"(?m)^BPM:\s*(\d+)").unwrap();
+    let track_re = Regex::new(r"(?m)^TRACK:\s*(.+)").unwrap();
     let cc_re = Regex::new(r"(?m)^CC(?::\s*|\s+)(.+)").unwrap();
-    let time_re = Regex::new(r"TIME:\s*(.+)").unwrap();
+    let time_re = Regex::new(r"(?m)^TIME:\s*(\d+(?::\d{1,2})?)[ \t]*\r?$").unwrap();
     let marker_re = Regex::new(r"#:\s*(.*)").unwrap();
 
     let bpm = bpm_re
@@ -133,10 +194,14 @@ fn is_chord_separator_token(token: &str) -> bool {
             .all(|c| matches!(c, '|' | ':' | '-' | '–' | '—' | '/' | '\\' | '~' | '.' | '*' | '>'))
 }
 
-fn is_chord_token(raw_token: &str) -> bool {
-    let trimmed = raw_token
+fn clean_chord_token(raw_token: &str) -> &str {
+    raw_token
         .trim_matches(|c| matches!(c, '(' | ')' | ','))
-        .trim_end_matches(|c| matches!(c, '~' | '*' | '.' | '\\' | '/'));
+        .trim_end_matches(|c| matches!(c, '~' | '*' | '.' | '\\' | '/'))
+}
+
+fn is_chord_token(raw_token: &str) -> bool {
+    let trimmed = clean_chord_token(raw_token);
     if trimmed.is_empty() {
         return false;
     }
@@ -217,6 +282,30 @@ pub fn find_chord_line_byte_ranges(text: &str) -> Vec<(usize, usize)> {
     ranges
 }
 
+/// Extracts unique chord symbols from all chord-only lines in the order they first appear.
+pub fn extract_unique_chords(text: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut chords = Vec::new();
+
+    for (start, end) in find_chord_line_byte_ranges(text) {
+        let line = &text[start..end];
+        for raw_token in line.split_whitespace() {
+            let unwrapped = raw_token.trim_matches(|c| matches!(c, '(' | ')' | ','));
+            if unwrapped.is_empty() || is_chord_separator_token(unwrapped) {
+                continue;
+            }
+            let chord = clean_chord_token(raw_token);
+            if !chord.is_empty() && chord_token_regex().is_match(chord) {
+                if seen.insert(chord.to_string()) {
+                    chords.push(chord.to_string());
+                }
+            }
+        }
+    }
+
+    chords
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,6 +329,34 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_strict_time_to_seconds() {
+        assert_eq!(parse_strict_time_to_seconds("0"), Some(0));
+        assert_eq!(parse_strict_time_to_seconds("45"), Some(45));
+        assert_eq!(parse_strict_time_to_seconds("1:05"), Some(65));
+        assert_eq!(parse_strict_time_to_seconds(" 2:30 "), Some(150));
+        assert_eq!(parse_strict_time_to_seconds(""), None);
+        assert_eq!(parse_strict_time_to_seconds("abc"), None);
+        assert_eq!(parse_strict_time_to_seconds("-5"), None);
+        assert_eq!(parse_strict_time_to_seconds("1:60"), None);
+        assert_eq!(parse_strict_time_to_seconds("1:2:3"), None);
+        assert_eq!(parse_strict_time_to_seconds(":30"), None);
+        assert_eq!(parse_strict_time_to_seconds("1:"), None);
+    }
+
+    #[test]
+    fn test_parse_loop_bounds() {
+        assert_eq!(parse_loop_bounds("", "0:30", Some(180)), Ok((0, 30)));
+        assert_eq!(parse_loop_bounds("0:15", "1:00", Some(180)), Ok((15, 60)));
+        assert_eq!(parse_loop_bounds("2:00", "5:00", Some(180)), Ok((120, 180)));
+        assert!(parse_loop_bounds("1:00", "0:30", Some(180)).is_err());
+        assert!(parse_loop_bounds("0:30", "0:30", Some(180)).is_err());
+        assert!(parse_loop_bounds("3:00", "3:10", Some(180)).is_err());
+        assert!(parse_loop_bounds("0:10", "", Some(180)).is_err());
+        assert!(parse_loop_bounds("bad", "0:30", Some(180)).is_err());
+        assert!(parse_loop_bounds("0:10", "bad", Some(180)).is_err());
+    }
+
+    #[test]
     fn test_song_parsing() {
         let content = "BPM: 76\nTIME: 3:49\nTRACK: Free.mp3\nCC: free.png\n#: 0:00\n[Intro]\n#: 0:11\n#: f\n";
         let parsed = parse_song_content(content);
@@ -252,6 +369,23 @@ mod tests {
         assert_eq!(parsed.scroll_events[0].line_index, 4);
         assert_eq!(parsed.scroll_events[1].time_seconds, 11);
         assert_eq!(parsed.scroll_events[1].line_index, 6);
+    }
+
+    #[test]
+    fn test_metadata_ignores_prose_mentions() {
+        let content = "\
+Below is an example.\n\
+TIME: BPM: TRACK: and CC: all define properties loaded when you open the file.\n\
+\n\
+TIME: 4:23\n\
+BPM: 102\n\
+TRACK: House at Pooh Corner.mp3\n\
+CC: HouseAtPoohCorner.jpg\n";
+        let parsed = parse_song_content(content);
+        assert_eq!(parsed.total_time_seconds, Some(263));
+        assert_eq!(parsed.bpm, Some(102));
+        assert_eq!(parsed.track, Some("House at Pooh Corner.mp3".to_string()));
+        assert_eq!(parsed.cc, Some("HouseAtPoohCorner.jpg".to_string()));
     }
 
     #[test]
@@ -336,5 +470,27 @@ mod tests {
         let ranges = find_chord_line_byte_ranges(text);
         let extracted: Vec<&str> = ranges.iter().map(|&(s, e)| &text[s..e]).collect();
         assert_eq!(extracted, vec!["G    D", "C   Fmaj7"]);
+    }
+
+    #[test]
+    fn test_extract_unique_chords_order_and_dedup() {
+        let text = "\
+TIME: 3:00
+BPM: 102
+[Intro]
+    D               Em7             F#m7            G
+e|--------2-------|--------0-------|--------2-------|--------3-------|
+[Verse]
+D           Em        F#m       Bm
+Some lyrics with A and C
+       G           A         D
+| G | C | D | G | x2
+(C) (Dm) (Em) (Fmaj7)  N.C.
+D  D/C#  D/B  A /
+";
+        assert_eq!(
+            extract_unique_chords(text),
+            vec!["D", "Em7", "F#m7", "G", "Em", "F#m", "Bm", "A", "C", "Dm", "Fmaj7", "D/C#", "D/B"]
+        );
     }
 }

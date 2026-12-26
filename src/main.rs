@@ -1,15 +1,18 @@
 mod audio;
+mod chords;
+mod chords_window;
 mod formatting;
 mod parser;
 
 use audio::{get_audio_duration_seconds, AudioManager};
 use formatting::{
-    default_config_path, load_chord_color, load_formatting_sidecar, normalize_ranges,
-    rgba_channels_to_hex, save_chord_color, save_formatting_sidecar, FormatKind, FormatRange,
+    default_config_path, load_chord_color, load_formatting_sidecar, load_metronome_volume,
+    normalize_ranges, rgba_channels_to_hex, save_chord_color, save_formatting_sidecar,
+    save_metronome_volume, FormatKind, FormatRange,
 };
 use parser::{
-    find_chord_line_byte_ranges, format_seconds_to_time, parse_song_content, parse_time_to_seconds,
-    ScrollEvent,
+    find_chord_line_byte_ranges, format_seconds_to_time, parse_loop_bounds, parse_song_content,
+    parse_time_to_seconds, ScrollEvent,
 };
 
 use gtk4::gdk;
@@ -21,8 +24,8 @@ use gtk4::prelude::*;
 use gtk4::{
     Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, ColorDialog,
     ColorDialogButton, CssProvider, DropDown, Entry, EventControllerKey, FileDialog, FileFilter,
-    HeaderBar, Label, Orientation, PositionType, PropagationPhase, Scale, ScrolledWindow,
-    Separator, TextBuffer, TextIter, TextTag, TextView, ToggleButton, WrapMode,
+    HeaderBar, Label, MenuButton, Orientation, Popover, PositionType, PropagationPhase, Scale,
+    ScrolledWindow, Separator, TextBuffer, TextIter, TextTag, TextView, ToggleButton, WrapMode,
 };
 use regex::Regex;
 use std::cell::{Cell, RefCell};
@@ -64,12 +67,17 @@ pub struct Widgets {
     pub time_entry: Entry,
     pub total_time_entry: Entry,
     pub time_slider: Scale,
+    pub loop_check: CheckButton,
+    pub loop_start_entry: Entry,
+    pub loop_end_entry: Entry,
+    pub loop_play_button: Button,
     pub mp3_check: CheckButton,
     pub mp3_path_entry: Entry,
     pub image_path_entry: Entry,
     pub font_size_dropdown: DropDown,
     pub is_updating_total_time: Rc<Cell<bool>>,
     pub is_updating_mp3: Rc<Cell<bool>>,
+    pub chords_window: Rc<RefCell<Option<Rc<chords_window::ChordsWindow>>>>,
 }
 
 pub struct AppState {
@@ -85,6 +93,10 @@ pub struct AppState {
     pub metronome_source: Option<glib::SourceId>,
     pub warmup_source: Option<glib::SourceId>,
     pub warmup_remaining: u32,
+    pub is_loop_playing: bool,
+    pub is_loop_paused: bool,
+    pub loop_bounds: (i32, i32),
+    pub loop_timer_source: Option<glib::SourceId>,
 }
 
 const CSS_DATA: &str = "
@@ -241,6 +253,42 @@ fn build_ui(app: &Application) {
     let bpm_entry = Entry::builder().text("120").width_chars(5).build();
     toolbar_box.append(&bpm_entry);
 
+    let initial_metronome_volume = load_metronome_volume(&default_config_path());
+    let initial_vol_percent = (initial_metronome_volume * 100.0).round();
+
+    let vol_popover_box = GtkBox::new(Orientation::Vertical, 6);
+    vol_popover_box.set_margin_start(10);
+    vol_popover_box.set_margin_end(10);
+    vol_popover_box.set_margin_top(8);
+    vol_popover_box.set_margin_bottom(8);
+
+    let vol_header_box = GtkBox::new(Orientation::Horizontal, 8);
+    let vol_title_label = Label::new(Some("Metronome Volume"));
+    vol_title_label.set_halign(gtk4::Align::Start);
+    vol_title_label.set_hexpand(true);
+    let vol_percent_label = Label::new(Some(&format!("{:.0}%", initial_vol_percent)));
+    vol_percent_label.set_halign(gtk4::Align::End);
+    vol_header_box.append(&vol_title_label);
+    vol_header_box.append(&vol_percent_label);
+    vol_popover_box.append(&vol_header_box);
+
+    let metronome_volume_scale = Scale::with_range(Orientation::Horizontal, 0.0, 100.0, 1.0);
+    metronome_volume_scale.set_width_request(150);
+    metronome_volume_scale.set_draw_value(false);
+    metronome_volume_scale.set_value(initial_vol_percent as f64);
+    metronome_volume_scale.add_css_class("song-slider");
+    vol_popover_box.append(&metronome_volume_scale);
+
+    let vol_popover = Popover::new();
+    vol_popover.set_child(Some(&vol_popover_box));
+
+    let metronome_volume_button = MenuButton::builder()
+        .icon_name(metronome_volume_icon(initial_metronome_volume))
+        .tooltip_text(format!("Metronome Volume ({:.0}%)", initial_vol_percent))
+        .popover(&vol_popover)
+        .build();
+    toolbar_box.append(&metronome_volume_button);
+
     let spacer = GtkBox::new(Orientation::Horizontal, 0);
     spacer.set_hexpand(true);
     toolbar_box.append(&spacer);
@@ -322,6 +370,45 @@ fn build_ui(app: &Application) {
 
     let total_time_entry = Entry::builder().text("3:00").width_chars(5).build();
     scrubber_box.append(&total_time_entry);
+
+    let sep_loop = Separator::new(Orientation::Vertical);
+    scrubber_box.append(&sep_loop);
+
+    let loop_check = CheckButton::builder()
+        .label("LOOP")
+        .active(false)
+        .tooltip_text("Enable loop mode (stops main player)")
+        .build();
+    scrubber_box.append(&loop_check);
+
+    let loop_start_label = Label::new(Some("Start:"));
+    scrubber_box.append(&loop_start_label);
+
+    let loop_start_entry = Entry::builder()
+        .placeholder_text("0:00")
+        .width_chars(5)
+        .sensitive(false)
+        .tooltip_text("Loop start time (M:SS or SS)")
+        .build();
+    scrubber_box.append(&loop_start_entry);
+
+    let loop_end_label = Label::new(Some("End:"));
+    scrubber_box.append(&loop_end_label);
+
+    let loop_end_entry = Entry::builder()
+        .placeholder_text("0:30")
+        .width_chars(5)
+        .sensitive(false)
+        .tooltip_text("Loop end time (M:SS or SS)")
+        .build();
+    scrubber_box.append(&loop_end_entry);
+
+    let loop_play_button = Button::builder()
+        .label("Play")
+        .sensitive(false)
+        .tooltip_text("Play / Pause loop")
+        .build();
+    scrubber_box.append(&loop_play_button);
 
     root_box.append(&scrubber_box);
 
@@ -445,6 +532,12 @@ fn build_ui(app: &Application) {
     let reload_button = Button::builder().label("Reload").build();
     bottom_box.append(&reload_button);
 
+    let chords_button = Button::builder()
+        .label("Chords")
+        .tooltip_text("Open guitar chord diagram generator")
+        .build();
+    bottom_box.append(&chords_button);
+
     root_box.append(&bottom_box);
 
     // 5. App State and Widgets
@@ -481,13 +574,21 @@ fn build_ui(app: &Application) {
         time_entry: time_entry.clone(),
         total_time_entry: total_time_entry.clone(),
         time_slider: time_slider.clone(),
+        loop_check: loop_check.clone(),
+        loop_start_entry: loop_start_entry.clone(),
+        loop_end_entry: loop_end_entry.clone(),
+        loop_play_button: loop_play_button.clone(),
         mp3_check: mp3_check.clone(),
         mp3_path_entry: mp3_path_entry.clone(),
         image_path_entry: image_path_entry.clone(),
         font_size_dropdown: font_size_dropdown.clone(),
         is_updating_total_time,
         is_updating_mp3,
+        chords_window: Rc::new(RefCell::new(None)),
     };
+
+    let mut audio = AudioManager::new();
+    audio.set_metronome_volume(initial_metronome_volume);
 
     let state = Rc::new(RefCell::new(AppState {
         current_file_path: None,
@@ -497,11 +598,15 @@ fn build_ui(app: &Application) {
         total_time_seconds: DEFAULT_TOTAL_TIME_SECONDS,
         has_explicit_time: false,
         scroll_events: Vec::new(),
-        audio: AudioManager::new(),
+        audio,
         timer_source: None,
         metronome_source: None,
         warmup_source: None,
         warmup_remaining: 0,
+        is_loop_playing: false,
+        is_loop_paused: false,
+        loop_bounds: (0, 0),
+        loop_timer_source: None,
     }));
 
     // Flag to prevent recursive feedback loop when timer updates the slider
@@ -583,13 +688,61 @@ fn build_ui(app: &Application) {
 
     // Metronome checkbox toggle
     let bpm_entry_clone = bpm_entry.clone();
+    let vol_btn_clone = metronome_volume_button.clone();
     metronome_check.connect_toggled(move |btn| {
-        bpm_entry_clone.set_sensitive(btn.is_active());
-        if btn.is_active() {
+        let active = btn.is_active();
+        bpm_entry_clone.set_sensitive(active);
+        vol_btn_clone.set_sensitive(active);
+        if active {
             println!("Metronome enabled.");
         } else {
             println!("Metronome disabled.");
         }
+    });
+
+    // Metronome volume slider
+    let state_mv = state.clone();
+    let vol_btn_mv = metronome_volume_button.clone();
+    let vol_lbl_mv = vol_percent_label.clone();
+    metronome_volume_scale.connect_value_changed(move |scale| {
+        let percent = scale.value().round().clamp(0.0, 100.0);
+        let volume = (percent / 100.0) as f32;
+        state_mv.borrow_mut().audio.set_metronome_volume(volume);
+        vol_btn_mv.set_icon_name(metronome_volume_icon(volume));
+        let percent_text = format!("{:.0}%", percent);
+        vol_lbl_mv.set_text(&percent_text);
+        vol_btn_mv.set_tooltip_text(Some(&format!("Metronome Volume ({})", percent_text)));
+        if let Err(e) = save_metronome_volume(&default_config_path(), volume) {
+            eprintln!("Error saving metronome volume config: {}", e);
+        }
+    });
+
+    // Loop mode checkbox toggle
+    let state_lp = state.clone();
+    let wid_lp = widgets.clone();
+    let upd_lp = is_updating_slider.clone();
+    loop_check.connect_toggled(move |btn| {
+        let active = btn.is_active();
+        if active {
+            stop_all(&state_lp, &wid_lp, &upd_lp);
+            println!("Loop mode enabled.");
+        } else {
+            stop_loop(&state_lp, &wid_lp);
+            println!("Loop mode disabled.");
+        }
+        wid_lp.loop_start_entry.set_sensitive(active);
+        wid_lp.loop_end_entry.set_sensitive(active);
+        wid_lp.loop_play_button.set_sensitive(active);
+        wid_lp.start_stop_button.set_sensitive(!active);
+        wid_lp.pause_button.set_sensitive(!active);
+    });
+
+    // Loop independent Play / Pause button
+    let state_lpp = state.clone();
+    let wid_lpp = widgets.clone();
+    let upd_lpp = is_updating_slider.clone();
+    loop_play_button.connect_clicked(move |_| {
+        toggle_loop_play_pause(&state_lpp, &wid_lpp, &upd_lpp);
     });
 
     // Chord line color picker
@@ -687,6 +840,35 @@ fn build_ui(app: &Application) {
     let wid_open_img = widgets.clone();
     open_image_button.connect_clicked(move |_| {
         open_image_with_xdg(&state_open_img, &wid_open_img);
+    });
+
+    // Open Chord Diagrams window
+    let state_chords = state.clone();
+    let wid_chords = widgets.clone();
+    chords_button.connect_clicked(move |_| {
+        let get_snapshot: Rc<dyn Fn() -> (String, Option<PathBuf>)> = {
+            let buf = wid_chords.text_buffer.clone();
+            let st = state_chords.clone();
+            Rc::new(move || {
+                let text = buf
+                    .text(&buf.start_iter(), &buf.end_iter(), false)
+                    .to_string();
+                let path = st.borrow().current_file_path.clone();
+                (text, path)
+            })
+        };
+
+        let cw = {
+            let mut slot = wid_chords.chords_window.borrow_mut();
+            slot.get_or_insert_with(|| {
+                chords_window::ChordsWindow::new(&wid_chords.window, get_app_dir(), get_snapshot.clone())
+            })
+            .clone()
+        };
+
+        let (text, path) = get_snapshot();
+        cw.refresh(&text, path);
+        cw.present();
     });
 
     // MP3 path manual entry change
@@ -826,14 +1008,14 @@ fn build_ui(app: &Application) {
     });
     window.add_controller(pause_key_controller);
 
-    // Initial startup file: check play.txt in app dir, current directory, or next to binary
+    // Initial startup file: check songs/Play/play.txt in app dir, current directory, or next to binary
     let startup_files = [
-        get_app_dir().join("play.txt"),
-        PathBuf::from("play.txt"),
+        get_app_dir().join("songs").join("Play").join("play.txt"),
+        PathBuf::from("songs").join("Play").join("play.txt"),
         std::env::current_exe()
             .ok()
-            .and_then(|p| p.parent().map(|p| p.join("play.txt")))
-            .unwrap_or_else(|| PathBuf::from("play.txt")),
+            .and_then(|p| p.parent().map(|p| p.join("songs").join("Play").join("play.txt")))
+            .unwrap_or_else(|| PathBuf::from("songs").join("Play").join("play.txt")),
     ];
 
     for path in &startup_files {
@@ -848,6 +1030,18 @@ fn build_ui(app: &Application) {
     }
 
     window.present();
+}
+
+fn metronome_volume_icon(volume: f32) -> &'static str {
+    if volume <= 0.0 {
+        "audio-volume-muted-symbolic"
+    } else if volume < 0.34 {
+        "audio-volume-low-symbolic"
+    } else if volume < 0.67 {
+        "audio-volume-medium-symbolic"
+    } else {
+        "audio-volume-high-symbolic"
+    }
 }
 
 fn format_parts(widgets: &Widgets, kind: FormatKind) -> (&TextTag, &ToggleButton, &Rc<Cell<bool>>) {
@@ -1086,6 +1280,9 @@ fn toggle_scrolling_metronome(
     widgets: &Widgets,
     is_updating_slider: &Rc<Cell<bool>>,
 ) {
+    if widgets.loop_check.is_active() {
+        return;
+    }
     let is_running = state_rc.borrow().is_running;
     if is_running {
         stop_all(state_rc, widgets, is_updating_slider);
@@ -1394,6 +1591,210 @@ fn stop_all(
     widgets.text_view.scroll_to_iter(&mut iter, 0.0, true, 0.0, 0.0);
 }
 
+fn current_loop_bounds(state: &AppState, widgets: &Widgets) -> Result<(i32, i32), &'static str> {
+    let max_seconds = (state.total_time_seconds > 0).then_some(state.total_time_seconds);
+    parse_loop_bounds(
+        &widgets.loop_start_entry.text(),
+        &widgets.loop_end_entry.text(),
+        max_seconds,
+    )
+}
+
+fn start_loop_timer(
+    state_rc: &Rc<RefCell<AppState>>,
+    widgets: &Widgets,
+    is_updating_slider: &Rc<Cell<bool>>,
+) {
+    let state_t = state_rc.clone();
+    let wid_t = widgets.clone();
+    let upd_t = is_updating_slider.clone();
+    let source = glib::timeout_add_local(Duration::from_millis(50), move || {
+        let mut state = state_t.borrow_mut();
+        if !state.is_loop_playing || state.is_loop_paused {
+            state.loop_timer_source = None;
+            return glib::ControlFlow::Break;
+        }
+
+        // Keep using the last valid bounds if the user is mid-edit.
+        if let Ok(bounds) = current_loop_bounds(&state, &wid_t) {
+            state.loop_bounds = bounds;
+        }
+        let (loop_start, loop_end) = state.loop_bounds;
+        if loop_end <= loop_start {
+            state.loop_timer_source = None;
+            return glib::ControlFlow::Break;
+        }
+
+        let pos = state.audio.mp3_position();
+        let is_empty = state.audio.is_mp3_empty();
+        if is_empty || pos >= Duration::from_secs(loop_end as u64) {
+            state.audio.seek_mp3(Duration::from_secs(loop_start as u64));
+            state.audio.resume_mp3();
+            state.current_time_seconds = loop_start;
+            wid_t
+                .time_entry
+                .set_text(&format_seconds_to_time(loop_start));
+            upd_t.set(true);
+            wid_t.time_slider.set_value(loop_start as f64);
+            upd_t.set(false);
+            scroll_to_time(loop_start, &state, &wid_t);
+            return glib::ControlFlow::Continue;
+        }
+
+        let curr_sec = pos.as_secs() as i32;
+        if curr_sec != state.current_time_seconds {
+            state.current_time_seconds = curr_sec;
+            wid_t
+                .time_entry
+                .set_text(&format_seconds_to_time(curr_sec));
+            upd_t.set(true);
+            wid_t.time_slider.set_value(curr_sec as f64);
+            upd_t.set(false);
+            for event in &state.scroll_events {
+                if event.time_seconds == curr_sec {
+                    let target_line = (event.line_index as i32).saturating_sub(6);
+                    let buffer = &wid_t.text_buffer;
+                    let mut iter = buffer
+                        .iter_at_line(target_line)
+                        .unwrap_or_else(|| buffer.start_iter());
+                    wid_t.text_view.scroll_to_iter(&mut iter, 0.0, true, 0.0, 0.0);
+                }
+            }
+        }
+
+        glib::ControlFlow::Continue
+    });
+    state_rc.borrow_mut().loop_timer_source = Some(source);
+}
+
+fn toggle_loop_play_pause(
+    state_rc: &Rc<RefCell<AppState>>,
+    widgets: &Widgets,
+    is_updating_slider: &Rc<Cell<bool>>,
+) {
+    if !widgets.loop_check.is_active() {
+        return;
+    }
+
+    let (is_playing, is_paused) = {
+        let s = state_rc.borrow();
+        (s.is_loop_playing, s.is_loop_paused)
+    };
+
+    if is_playing && !is_paused {
+        let mut state = state_rc.borrow_mut();
+        state.is_loop_paused = true;
+        state.audio.pause_mp3();
+        if let Some(id) = state.loop_timer_source.take() {
+            id.remove();
+        }
+        widgets.loop_play_button.set_label("Play");
+        widgets.loop_play_button.remove_css_class("running-btn");
+        println!("Loop paused.");
+        return;
+    }
+
+    if is_playing && is_paused {
+        let bounds = {
+            let state = state_rc.borrow();
+            current_loop_bounds(&state, widgets)
+        };
+        let (loop_start, loop_end) = match bounds {
+            Ok(b) => b,
+            Err(msg) => {
+                eprintln!("{}", msg);
+                widgets.loop_play_button.set_tooltip_text(Some(msg));
+                return;
+            }
+        };
+        {
+            let mut state = state_rc.borrow_mut();
+            state.loop_bounds = (loop_start, loop_end);
+            state.is_loop_paused = false;
+            state.audio.resume_mp3();
+        }
+        widgets.loop_play_button.set_label("Pause");
+        widgets.loop_play_button.add_css_class("running-btn");
+        widgets
+            .loop_play_button
+            .set_tooltip_text(Some("Play / Pause loop"));
+        start_loop_timer(state_rc, widgets, is_updating_slider);
+        println!("Loop resumed.");
+        return;
+    }
+
+    let (bounds, has_mp3) = {
+        let state = state_rc.borrow();
+        (
+            current_loop_bounds(&state, widgets),
+            state.audio.current_mp3_path().is_some(),
+        )
+    };
+    if !has_mp3 {
+        let msg = "No MP3 loaded to loop";
+        eprintln!("{}", msg);
+        widgets.loop_play_button.set_tooltip_text(Some(msg));
+        return;
+    }
+    let (loop_start, loop_end) = match bounds {
+        Ok(b) => b,
+        Err(msg) => {
+            eprintln!("{}", msg);
+            widgets.loop_play_button.set_tooltip_text(Some(msg));
+            return;
+        }
+    };
+
+    {
+        let mut state = state_rc.borrow_mut();
+        state.loop_bounds = (loop_start, loop_end);
+        state.is_loop_playing = true;
+        state.is_loop_paused = false;
+        state.current_time_seconds = loop_start;
+        state.audio.seek_mp3(Duration::from_secs(loop_start as u64));
+        state.audio.resume_mp3();
+        scroll_to_time(loop_start, &state, widgets);
+    }
+
+    widgets
+        .time_entry
+        .set_text(&format_seconds_to_time(loop_start));
+    is_updating_slider.set(true);
+    widgets.time_slider.set_value(loop_start as f64);
+    is_updating_slider.set(false);
+    widgets.loop_play_button.set_label("Pause");
+    widgets.loop_play_button.add_css_class("running-btn");
+    widgets
+        .loop_play_button
+        .set_tooltip_text(Some("Play / Pause loop"));
+
+    start_loop_timer(state_rc, widgets, is_updating_slider);
+    println!(
+        "Loop started: {} -> {}.",
+        format_seconds_to_time(loop_start),
+        format_seconds_to_time(loop_end)
+    );
+}
+
+fn stop_loop(state_rc: &Rc<RefCell<AppState>>, widgets: &Widgets) {
+    let mut state = state_rc.borrow_mut();
+    let was_active = state.is_loop_playing || state.loop_timer_source.is_some();
+    state.is_loop_playing = false;
+    state.is_loop_paused = false;
+    if let Some(id) = state.loop_timer_source.take() {
+        id.remove();
+    }
+    if was_active {
+        state.audio.stop_mp3();
+        println!("Loop stopped.");
+    }
+    widgets.loop_play_button.set_label("Play");
+    widgets.loop_play_button.remove_css_class("running-btn");
+    widgets
+        .loop_play_button
+        .set_tooltip_text(Some("Play / Pause loop"));
+}
+
 /// Updates the total song time in state, text entry, and scrubber slider without marking it as manually edited.
 fn set_total_time(total_seconds: i32, state_rc: &Rc<RefCell<AppState>>, widgets: &Widgets) {
     let clamped = total_seconds.max(1);
@@ -1457,6 +1858,7 @@ fn load_file_content(
 ) {
     match std::fs::read_to_string(path) {
         Ok(content) => {
+            stop_loop(state_rc, widgets);
             stop_all(state_rc, widgets, is_updating_slider);
 
             widgets.is_loading_file.set(true);
@@ -1576,8 +1978,17 @@ fn load_file_content(
             sync_format_state_from_cursor(widgets);
 
             // Re-parse scroll events for seeking
-            let mut state = state_rc.borrow_mut();
-            state.scroll_events = parsed.scroll_events;
+            {
+                let mut state = state_rc.borrow_mut();
+                state.scroll_events = parsed.scroll_events;
+            }
+
+            // Keep an open Chords window synchronized with the newly loaded song
+            if let Some(cw) = widgets.chords_window.borrow().as_ref() {
+                if cw.is_visible() {
+                    cw.refresh(&content, Some(path.to_path_buf()));
+                }
+            }
         }
         Err(e) => eprintln!("Error loading file {:?}: {}", path, e),
     }

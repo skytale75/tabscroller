@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_CHORD_COLOR: &str = "#89B4FA";
+pub const DEFAULT_METRONOME_VOLUME: f32 = 1.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FormatKind {
@@ -157,22 +158,53 @@ pub fn rgba_channels_to_hex(r: f32, g: f32, b: f32) -> String {
     format!("#{:02X}{:02X}{:02X}", to_u8(r), to_u8(g), to_u8(b))
 }
 
-pub fn parse_chord_color(content: &str) -> Option<String> {
+fn parse_config_value<'a>(content: &'a str, target_key: &str) -> Option<&'a str> {
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         if let Some((key, value)) = trimmed.split_once('=') {
-            if key.trim() == "chord_color" {
-                let color = value.trim();
-                if is_valid_hex_color(color) {
-                    return Some(color.to_ascii_uppercase());
-                }
+            if key.trim() == target_key {
+                return Some(value.trim());
             }
         }
     }
     None
+}
+
+fn save_config_value(config_path: &Path, target_key: &str, value: &str) -> std::io::Result<()> {
+    if let Some(parent) = config_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut updated = false;
+    if let Ok(existing) = fs::read_to_string(config_path) {
+        for line in existing.lines() {
+            if let Some((key, _)) = line.split_once('=') {
+                if key.trim() == target_key {
+                    lines.push(format!("{}={}", target_key, value));
+                    updated = true;
+                    continue;
+                }
+            }
+            lines.push(line.to_string());
+        }
+    }
+    if !updated {
+        lines.push(format!("{}={}", target_key, value));
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    fs::write(config_path, out)
+}
+
+pub fn parse_chord_color(content: &str) -> Option<String> {
+    let color = parse_config_value(content, "chord_color")?;
+    is_valid_hex_color(color).then(|| color.to_ascii_uppercase())
 }
 
 pub fn load_chord_color(config_path: &Path) -> String {
@@ -189,32 +221,31 @@ pub fn save_chord_color(config_path: &Path, hex_color: &str) -> std::io::Result<
             format!("Invalid hex color: {}", hex_color),
         ));
     }
-    if let Some(parent) = config_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
+    save_config_value(config_path, "chord_color", &hex_color.to_ascii_uppercase())
+}
 
-    let mut lines: Vec<String> = Vec::new();
-    let mut updated = false;
-    if let Ok(existing) = fs::read_to_string(config_path) {
-        for line in existing.lines() {
-            if let Some((key, _)) = line.split_once('=') {
-                if key.trim() == "chord_color" {
-                    lines.push(format!("chord_color={}", hex_color.to_ascii_uppercase()));
-                    updated = true;
-                    continue;
-                }
-            }
-            lines.push(line.to_string());
-        }
+pub fn parse_metronome_volume(content: &str) -> Option<f32> {
+    let raw = parse_config_value(content, "metronome_volume")?;
+    let val = raw.parse::<f32>().ok()?;
+    val.is_finite().then(|| val.clamp(0.0, 1.0))
+}
+
+pub fn load_metronome_volume(config_path: &Path) -> f32 {
+    fs::read_to_string(config_path)
+        .ok()
+        .and_then(|content| parse_metronome_volume(&content))
+        .unwrap_or(DEFAULT_METRONOME_VOLUME)
+}
+
+pub fn save_metronome_volume(config_path: &Path, volume: f32) -> std::io::Result<()> {
+    if !volume.is_finite() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Invalid metronome volume: {}", volume),
+        ));
     }
-    if !updated {
-        lines.push(format!("chord_color={}", hex_color.to_ascii_uppercase()));
-    }
-    let mut out = lines.join("\n");
-    out.push('\n');
-    fs::write(config_path, out)
+    let clamped = volume.clamp(0.0, 1.0);
+    save_config_value(config_path, "metronome_volume", &format!("{:.2}", clamped))
 }
 
 #[cfg(test)]
@@ -339,6 +370,42 @@ mod tests {
         assert!(is_valid_hex_color("#abc"));
         assert!(!is_valid_hex_color("blue"));
         assert!(!is_valid_hex_color("#12345"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_metronome_volume_persistence() {
+        let dir = std::env::temp_dir().join("music_scroller_vol_cfg_test");
+        let _ = fs::remove_dir_all(&dir);
+        let cfg = dir.join("config.txt");
+
+        assert_eq!(load_metronome_volume(&cfg), DEFAULT_METRONOME_VOLUME);
+        save_metronome_volume(&cfg, 0.42).unwrap();
+        assert!((load_metronome_volume(&cfg) - 0.42).abs() < 1e-6);
+
+        // Clamp values outside 0.0..=1.0
+        save_metronome_volume(&cfg, 1.5).unwrap();
+        assert_eq!(load_metronome_volume(&cfg), 1.0);
+        save_metronome_volume(&cfg, -0.3).unwrap();
+        assert_eq!(load_metronome_volume(&cfg), 0.0);
+
+        // Reject non-finite values
+        assert!(save_metronome_volume(&cfg, f32::NAN).is_err());
+        assert!(save_metronome_volume(&cfg, f32::INFINITY).is_err());
+
+        // Invalid stored value falls back to default; out-of-range stored value clamps
+        assert_eq!(parse_metronome_volume("metronome_volume=abc"), None);
+        assert_eq!(parse_metronome_volume("metronome_volume=NaN"), None);
+        assert_eq!(parse_metronome_volume("metronome_volume=2.0"), Some(1.0));
+        assert_eq!(parse_metronome_volume("metronome_volume=-1.0"), Some(0.0));
+
+        // Preserve unrelated settings like chord_color
+        fs::write(&cfg, "chord_color=#112233\nmetronome_volume=0.80\n").unwrap();
+        save_metronome_volume(&cfg, 0.55).unwrap();
+        let contents = fs::read_to_string(&cfg).unwrap();
+        assert!(contents.contains("chord_color=#112233"));
+        assert!(contents.contains("metronome_volume=0.55"));
 
         let _ = fs::remove_dir_all(&dir);
     }

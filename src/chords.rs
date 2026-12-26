@@ -1,0 +1,1794 @@
+use gtk4::cairo;
+use gtk4::gdk_pixbuf::{Colorspace, Pixbuf};
+use gtk4::glib;
+use std::collections::{HashMap, HashSet};
+use std::f64::consts::PI;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Standard tuning pitch classes (C=0 .. B=11) from low E (left) to high E (right).
+const OPEN_STRING_PITCHES: [u8; 6] = [4, 9, 2, 7, 11, 4];
+
+const FRET_ROWS: usize = 5;
+pub const GRID_COLUMNS: usize = 6;
+
+/// Default dimensions for chord cards in preview and exported JPEG.
+pub const PREVIEW_CARD_WIDTH: f64 = 186.0;
+pub const PREVIEW_CARD_HEIGHT: f64 = 269.0;
+pub const EXPORT_CARD_WIDTH: i32 = 300;
+pub const EXPORT_CARD_HEIGHT: i32 = 434;
+const EXPORT_PADDING: i32 = 32;
+const EXPORT_GAP: i32 = 24;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Barre {
+    pub fret: u8,
+    pub from_string: usize, // inclusive, 0 = low E
+    pub to_string: usize,   // inclusive, 5 = high E
+    pub finger: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChordVoicing {
+    /// `-1` = muted (`X`), `0` = open (`O`), `1..=15` = fret number.
+    /// Ordered from low E (index 0, left) to high E (index 5, right).
+    pub frets: [i8; 6],
+    /// Finger numbers (`1..=4`) for fretted strings, `None` for open/muted.
+    pub fingers: [Option<u8>; 6],
+    /// Optional barre indicator across consecutive strings.
+    pub barre: Option<Barre>,
+}
+
+impl ChordVoicing {
+    pub const fn new(
+        frets: [i8; 6],
+        fingers: [Option<u8>; 6],
+        barre: Option<Barre>,
+    ) -> Self {
+        Self {
+            frets,
+            fingers,
+            barre,
+        }
+    }
+
+    /// Lowest fretted note (`> 0`), or `0` if all sounded strings are open.
+    pub fn min_fretted_fret(&self) -> u8 {
+        self.frets
+            .iter()
+            .filter(|&&f| f > 0)
+            .map(|&f| f as u8)
+            .min()
+            .unwrap_or(0)
+    }
+
+    /// Highest fretted note (`> 0`), or `0` if all sounded strings are open.
+    pub fn max_fretted_fret(&self) -> u8 {
+        self.frets
+            .iter()
+            .filter(|&&f| f > 0)
+            .map(|&f| f as u8)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Starting fret of the 5-row diagram window. Returns `1` whenever all fretted notes fit in 1..=5.
+    pub fn base_fret(&self) -> u8 {
+        let max_fret = self.max_fretted_fret();
+        if max_fret <= FRET_ROWS as u8 {
+            1
+        } else {
+            self.min_fretted_fret().max(1)
+        }
+    }
+
+    /// Fret span between lowest and highest fretted notes.
+    pub fn fret_span(&self) -> u8 {
+        let min_f = self.min_fretted_fret();
+        let max_f = self.max_fretted_fret();
+        if min_f == 0 {
+            0
+        } else {
+            max_f.saturating_sub(min_f)
+        }
+    }
+
+    /// Number of muted strings.
+    pub fn muted_count(&self) -> usize {
+        self.frets.iter().filter(|&&f| f < 0).count()
+    }
+
+    /// Number of open strings.
+    pub fn open_count(&self) -> usize {
+        self.frets.iter().filter(|&&f| f == 0).count()
+    }
+
+    /// Stable string key for persistence (e.g. `"-1,-1,0,2,3,2"`).
+    pub fn signature(&self) -> String {
+        self.frets
+            .iter()
+            .map(|f| f.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// Returns the sort key placing open / closest-to-1st-fret voicings first.
+    fn position_sort_key(&self) -> (u8, u8, u8, usize, i8) {
+        let base = self.base_fret();
+        let min_f = self.min_fretted_fret();
+        let max_f = self.max_fretted_fret();
+        // Prefer lowest base fret, then lowest max fret, then smallest span,
+        // then fewer muted strings, then more open strings.
+        (
+            base,
+            max_f,
+            self.fret_span(),
+            self.muted_count(),
+            -(self.open_count() as i8) + if min_f == 0 { -2 } else { 0 },
+        )
+    }
+
+    /// Transposes all fretted (and optionally open) notes up by `semitones`.
+    /// Muted strings stay muted. When `use_barre` is true, open strings become barred at `semitones`.
+    fn transpose(&self, semitones: i8, barre_from_string: Option<usize>) -> Option<Self> {
+        if semitones <= 0 {
+            return Some(self.clone());
+        }
+        let mut new_frets = [-1i8; 6];
+        let mut new_fingers = [None; 6];
+        let mut min_new = 99i8;
+        let mut max_new = 0i8;
+
+        for i in 0..6 {
+            let f = self.frets[i];
+            if f < 0 {
+                new_frets[i] = -1;
+                new_fingers[i] = None;
+            } else {
+                let nf = f + semitones;
+                if nf > 15 {
+                    return None;
+                }
+                new_frets[i] = nf;
+                min_new = min_new.min(nf);
+                max_new = max_new.max(nf);
+                if f == 0 {
+                    new_fingers[i] = Some(1);
+                } else {
+                    new_fingers[i] = self.fingers[i];
+                }
+            }
+        }
+
+        if max_new - min_new > 4 {
+            return None;
+        }
+
+        let barre = if let Some(from) = barre_from_string {
+            let barre_fret = new_frets[from];
+            if barre_fret > 0 {
+                let mut to = from;
+                for i in from..6 {
+                    if new_frets[i] == barre_fret {
+                        to = i;
+                    }
+                }
+                if to > from {
+                    Some(Barre {
+                        fret: barre_fret as u8,
+                        from_string: from,
+                        to_string: to,
+                        finger: 1,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Some(Self {
+            frets: new_frets,
+            fingers: new_fingers,
+            barre,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChordQuality {
+    Major,
+    Minor,
+    Dom7,
+    Maj7,
+    Min7,
+    Dim,
+    Dim7,
+    Aug,
+    Sus2,
+    Sus4,
+    Dom7Sus4,
+    Maj6,
+    Min6,
+    Dom9,
+    Maj9,
+    Min9,
+    Add9,
+    Power5,
+    HalfDim7, // m7b5
+    SixNine,
+    Dom11,
+    Dom13,
+    Min11,
+    MinMaj7,
+}
+
+impl ChordQuality {
+    #[cfg(test)]
+    fn intervals(self) -> &'static [u8] {
+        match self {
+            ChordQuality::Major => &[0, 4, 7],
+            ChordQuality::Minor => &[0, 3, 7],
+            ChordQuality::Dom7 => &[0, 4, 7, 10],
+            ChordQuality::Maj7 => &[0, 4, 7, 11],
+            ChordQuality::Min7 => &[0, 3, 7, 10],
+            ChordQuality::Dim => &[0, 3, 6],
+            ChordQuality::Dim7 => &[0, 3, 6, 9],
+            ChordQuality::Aug => &[0, 4, 8],
+            ChordQuality::Sus2 => &[0, 2, 7],
+            ChordQuality::Sus4 => &[0, 5, 7],
+            ChordQuality::Dom7Sus4 => &[0, 5, 7, 10],
+            ChordQuality::Maj6 => &[0, 4, 7, 9],
+            ChordQuality::Min6 => &[0, 3, 7, 9],
+            ChordQuality::Dom9 => &[0, 4, 7, 10, 2],
+            ChordQuality::Maj9 => &[0, 4, 7, 11, 2],
+            ChordQuality::Min9 => &[0, 3, 7, 10, 2],
+            ChordQuality::Add9 => &[0, 4, 7, 2],
+            ChordQuality::Power5 => &[0, 7],
+            ChordQuality::HalfDim7 => &[0, 3, 6, 10],
+            ChordQuality::SixNine => &[0, 4, 7, 9, 2],
+            ChordQuality::Dom11 => &[0, 4, 7, 10, 2, 5],
+            ChordQuality::Dom13 => &[0, 4, 7, 10, 2, 9],
+            ChordQuality::Min11 => &[0, 3, 7, 10, 2, 5],
+            ChordQuality::MinMaj7 => &[0, 3, 7, 11],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedChord {
+    root: u8,
+    quality: ChordQuality,
+    bass: Option<u8>,
+}
+
+fn parse_note(s: &str) -> Option<(u8, usize)> {
+    let mut chars = s.chars();
+    let letter = chars.next()?;
+    let base = match letter {
+        'C' => 0i8,
+        'D' => 2,
+        'E' => 4,
+        'F' => 5,
+        'G' => 7,
+        'A' => 9,
+        'B' => 11,
+        _ => return None,
+    };
+    let mut consumed = letter.len_utf8();
+    let mut semitone = base;
+    if let Some(acc) = chars.next() {
+        match acc {
+            '#' | '♯' => {
+                semitone += 1;
+                consumed += acc.len_utf8();
+            }
+            'b' | '♭' => {
+                semitone -= 1;
+                consumed += acc.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    Some(((semitone.rem_euclid(12)) as u8, consumed))
+}
+
+fn parse_quality(suffix: &str) -> Option<ChordQuality> {
+    let s = suffix.trim();
+    match s {
+        "" | "maj" | "MAJ" | "Maj" | "M" => Some(ChordQuality::Major),
+        "m" | "min" | "MIN" | "Min" | "-" => Some(ChordQuality::Minor),
+        "7" | "dom7" | "DOM7" => Some(ChordQuality::Dom7),
+        "maj7" | "MAJ7" | "Maj7" | "M7" | "Δ" | "Δ7" => Some(ChordQuality::Maj7),
+        "m7" | "min7" | "MIN7" | "Min7" => Some(ChordQuality::Min7),
+        "dim" | "DIM" | "°" => Some(ChordQuality::Dim),
+        "dim7" | "DIM7" | "°7" => Some(ChordQuality::Dim7),
+        "aug" | "AUG" | "+" => Some(ChordQuality::Aug),
+        "sus2" | "SUS2" => Some(ChordQuality::Sus2),
+        "sus" | "sus4" | "SUS" | "SUS4" => Some(ChordQuality::Sus4),
+        "7sus4" | "7sus" | "7SUS4" => Some(ChordQuality::Dom7Sus4),
+        "6" | "maj6" | "M6" => Some(ChordQuality::Maj6),
+        "m6" | "min6" => Some(ChordQuality::Min6),
+        "9" => Some(ChordQuality::Dom9),
+        "maj9" | "MAJ9" | "Maj9" | "M9" => Some(ChordQuality::Maj9),
+        "m9" | "min9" => Some(ChordQuality::Min9),
+        "add9" | "ADD9" | "2" => Some(ChordQuality::Add9),
+        "5" => Some(ChordQuality::Power5),
+        "m7b5" | "m7♭5" | "ø" | "ø7" => Some(ChordQuality::HalfDim7),
+        "6/9" => Some(ChordQuality::SixNine),
+        "11" => Some(ChordQuality::Dom11),
+        "13" => Some(ChordQuality::Dom13),
+        "m11" | "min11" => Some(ChordQuality::Min11),
+        "mMaj7" | "mM7" | "mmaj7" | "m(maj7)" => Some(ChordQuality::MinMaj7),
+        "madd9" => Some(ChordQuality::Min9),
+        _ => {
+            // Reasonable fallback for extended/altered labels
+            let lower = s.to_ascii_lowercase();
+            if lower.starts_with("maj7") || lower.starts_with("maj9") {
+                Some(ChordQuality::Maj7)
+            } else if lower.starts_with("m7b5") {
+                Some(ChordQuality::HalfDim7)
+            } else if lower.starts_with("m7") {
+                Some(ChordQuality::Min7)
+            } else if lower.starts_with("m9") {
+                Some(ChordQuality::Min9)
+            } else if lower.starts_with("m6") {
+                Some(ChordQuality::Min6)
+            } else if lower.starts_with("m") && !lower.starts_with("maj") {
+                Some(ChordQuality::Minor)
+            } else if lower.contains("sus4") {
+                Some(ChordQuality::Sus4)
+            } else if lower.contains("sus2") {
+                Some(ChordQuality::Sus2)
+            } else if lower.contains("dim") {
+                Some(ChordQuality::Dim)
+            } else if lower.contains("aug") {
+                Some(ChordQuality::Aug)
+            } else if lower.contains("add9") {
+                Some(ChordQuality::Add9)
+            } else if lower.contains('7') {
+                Some(ChordQuality::Dom7)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn parse_chord_symbol(name: &str) -> Option<ParsedChord> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Special-case "6/9" so we don't mistake "/9" for a slash bass note.
+    let (main_part, bass) = if trimmed.ends_with("6/9") {
+        (trimmed, None)
+    } else if let Some((left, right)) = trimmed.split_once('/') {
+        let bass_note = parse_note(right).map(|(n, _)| n);
+        (left, bass_note)
+    } else {
+        (trimmed, None)
+    };
+
+    let (root, consumed) = parse_note(main_part)?;
+    let suffix = &main_part[consumed..];
+    let quality = parse_quality(suffix)?;
+    Some(ParsedChord {
+        root,
+        quality,
+        bass,
+    })
+}
+
+/// Formats a chord name for the diagram header, matching `Chord_Sample.png` ("D Major").
+pub fn chord_display_name(raw_name: &str) -> String {
+    let trimmed = raw_name.trim();
+    if let Some((root_note, consumed)) = parse_note(trimmed) {
+        let _ = root_note;
+        let root_str = &trimmed[..consumed];
+        let rest = &trimmed[consumed..];
+        if rest.is_empty() {
+            return format!("{} Major", root_str);
+        }
+        if rest == "m" || rest == "min" {
+            return format!("{} Minor", root_str);
+        }
+    }
+    trimmed.to_string()
+}
+
+fn voicing(frets: [i8; 6], fingers: [u8; 6]) -> ChordVoicing {
+    let mut f_opt = [None; 6];
+    for i in 0..6 {
+        if frets[i] > 0 && fingers[i] > 0 {
+            f_opt[i] = Some(fingers[i]);
+        }
+    }
+    ChordVoicing::new(frets, f_opt, None)
+}
+
+fn barre_voicing(
+    frets: [i8; 6],
+    fingers: [u8; 6],
+    barre_fret: u8,
+    from_string: usize,
+    to_string: usize,
+    barre_finger: u8,
+) -> ChordVoicing {
+    let mut v = voicing(frets, fingers);
+    v.barre = Some(Barre {
+        fret: barre_fret,
+        from_string,
+        to_string,
+        finger: barre_finger,
+    });
+    v
+}
+
+/// Movable shape anchored on its base root pitch.
+struct MovableTemplate {
+    base_root_pitch: u8, // pitch class at open/shape position (semitones=0)
+    frets: [i8; 6],
+    fingers: [u8; 6],
+    barre_from: Option<usize>,
+    /// If true, allow `semitones == 0` as an open chord; otherwise require `semitones >= 1`.
+    allow_open: bool,
+}
+
+fn movable_templates(quality: ChordQuality) -> Vec<MovableTemplate> {
+    let mut t = Vec::new();
+    match quality {
+        ChordQuality::Major => {
+            // E-shape (root on low E)
+            t.push(MovableTemplate {
+                base_root_pitch: 4,
+                frets: [0, 2, 2, 1, 0, 0],
+                fingers: [1, 3, 4, 2, 1, 1],
+                barre_from: Some(0),
+                allow_open: false,
+            });
+            // A-shape (root on A)
+            t.push(MovableTemplate {
+                base_root_pitch: 9,
+                frets: [-1, 0, 2, 2, 2, 0],
+                fingers: [0, 1, 2, 3, 4, 1],
+                barre_from: Some(1),
+                allow_open: false,
+            });
+            // D-shape (root on D)
+            t.push(MovableTemplate {
+                base_root_pitch: 2,
+                frets: [-1, -1, 0, 2, 3, 2],
+                fingers: [0, 0, 1, 2, 4, 3],
+                barre_from: None,
+                allow_open: false,
+            });
+        }
+        ChordQuality::Minor => {
+            // Em-shape (root on low E)
+            t.push(MovableTemplate {
+                base_root_pitch: 4,
+                frets: [0, 2, 2, 0, 0, 0],
+                fingers: [1, 3, 4, 1, 1, 1],
+                barre_from: Some(0),
+                allow_open: false,
+            });
+            // Am-shape (root on A)
+            t.push(MovableTemplate {
+                base_root_pitch: 9,
+                frets: [-1, 0, 2, 2, 1, 0],
+                fingers: [0, 1, 3, 4, 2, 1],
+                barre_from: Some(1),
+                allow_open: false,
+            });
+            // Dm-shape (root on D)
+            t.push(MovableTemplate {
+                base_root_pitch: 2,
+                frets: [-1, -1, 0, 2, 3, 1],
+                fingers: [0, 0, 1, 3, 4, 2],
+                barre_from: None,
+                allow_open: false,
+            });
+        }
+        ChordQuality::Dom7 => {
+            // E7-shape
+            t.push(MovableTemplate {
+                base_root_pitch: 4,
+                frets: [0, 2, 0, 1, 0, 0],
+                fingers: [1, 3, 1, 2, 1, 1],
+                barre_from: Some(0),
+                allow_open: false,
+            });
+            // A7-shape
+            t.push(MovableTemplate {
+                base_root_pitch: 9,
+                frets: [-1, 0, 2, 0, 2, 0],
+                fingers: [0, 1, 3, 1, 4, 1],
+                barre_from: Some(1),
+                allow_open: false,
+            });
+        }
+        ChordQuality::Maj7 => {
+            // E-rooted maj7: 1 - 3 2 1 - (x=muted A, or 0 - 1 1 0 -)
+            t.push(MovableTemplate {
+                base_root_pitch: 4,
+                frets: [0, -1, 1, 1, 0, -1],
+                fingers: [1, 0, 3, 4, 2, 0],
+                barre_from: None,
+                allow_open: false,
+            });
+            // A-shape maj7
+            t.push(MovableTemplate {
+                base_root_pitch: 9,
+                frets: [-1, 0, 2, 1, 2, 0],
+                fingers: [0, 1, 3, 2, 4, 1],
+                barre_from: Some(1),
+                allow_open: false,
+            });
+            // D-shape maj7
+            t.push(MovableTemplate {
+                base_root_pitch: 2,
+                frets: [-1, -1, 0, 2, 2, 2],
+                fingers: [0, 0, 1, 2, 3, 4],
+                barre_from: None,
+                allow_open: false,
+            });
+        }
+        ChordQuality::Min7 => {
+            // Em7-shape (root on low E)
+            t.push(MovableTemplate {
+                base_root_pitch: 4,
+                frets: [0, 2, 0, 0, 0, 0],
+                fingers: [1, 3, 1, 1, 1, 1],
+                barre_from: Some(0),
+                allow_open: false,
+            });
+            // Am7-shape (root on A)
+            t.push(MovableTemplate {
+                base_root_pitch: 9,
+                frets: [-1, 0, 2, 0, 1, 0],
+                fingers: [0, 1, 3, 1, 2, 1],
+                barre_from: Some(1),
+                allow_open: false,
+            });
+        }
+        ChordQuality::Dim => {
+            t.push(MovableTemplate {
+                base_root_pitch: 9,
+                frets: [-1, 0, 1, 2, 1, -1],
+                fingers: [0, 1, 2, 4, 3, 0],
+                barre_from: None,
+                allow_open: true,
+            });
+            t.push(MovableTemplate {
+                base_root_pitch: 2,
+                frets: [-1, -1, 0, 1, 3, 1],
+                fingers: [0, 0, 1, 2, 4, 3],
+                barre_from: None,
+                allow_open: true,
+            });
+        }
+        ChordQuality::Dim7 => {
+            t.push(MovableTemplate {
+                base_root_pitch: 4,
+                frets: [0, -1, -1, 0, -1, 0],
+                fingers: [1, 0, 0, 2, 0, 3],
+                barre_from: None,
+                allow_open: false,
+            });
+            t.push(MovableTemplate {
+                base_root_pitch: 10, // Bbdim7 = x12020
+                frets: [-1, 1, 2, 0, 2, -1],
+                fingers: [0, 2, 3, 1, 4, 0],
+                barre_from: None,
+                allow_open: true,
+            });
+            t.push(MovableTemplate {
+                base_root_pitch: 2, // Ddim7 = xx0101
+                frets: [-1, -1, 0, 1, 0, 1],
+                fingers: [0, 0, 1, 3, 2, 4],
+                barre_from: None,
+                allow_open: true,
+            });
+        }
+        ChordQuality::Aug => {
+            t.push(MovableTemplate {
+                base_root_pitch: 4,
+                frets: [0, 3, 2, 1, 1, 0],
+                fingers: [1, 4, 3, 2, 2, 1],
+                barre_from: None,
+                allow_open: true,
+            });
+            t.push(MovableTemplate {
+                base_root_pitch: 4, // Eaug = xx2110
+                frets: [-1, -1, 2, 1, 1, 0],
+                fingers: [0, 0, 4, 2, 3, 1],
+                barre_from: None,
+                allow_open: true,
+            });
+        }
+        ChordQuality::Sus2 => {
+            t.push(MovableTemplate {
+                base_root_pitch: 9,
+                frets: [-1, 0, 2, 2, 0, 0],
+                fingers: [0, 1, 3, 4, 1, 1],
+                barre_from: Some(1),
+                allow_open: false,
+            });
+            t.push(MovableTemplate {
+                base_root_pitch: 2,
+                frets: [-1, -1, 0, 2, 3, 0],
+                fingers: [0, 0, 1, 3, 4, 1],
+                barre_from: None,
+                allow_open: false,
+            });
+        }
+        ChordQuality::Sus4 => {
+            t.push(MovableTemplate {
+                base_root_pitch: 4,
+                frets: [0, 2, 2, 2, 0, 0],
+                fingers: [1, 2, 3, 4, 1, 1],
+                barre_from: Some(0),
+                allow_open: false,
+            });
+            t.push(MovableTemplate {
+                base_root_pitch: 9,
+                frets: [-1, 0, 2, 2, 3, 0],
+                fingers: [0, 1, 2, 3, 4, 1],
+                barre_from: Some(1),
+                allow_open: false,
+            });
+        }
+        ChordQuality::Dom7Sus4 => {
+            t.push(MovableTemplate {
+                base_root_pitch: 4,
+                frets: [0, 2, 0, 2, 0, 0],
+                fingers: [1, 3, 1, 4, 1, 1],
+                barre_from: Some(0),
+                allow_open: false,
+            });
+            t.push(MovableTemplate {
+                base_root_pitch: 9,
+                frets: [-1, 0, 2, 0, 3, 0],
+                fingers: [0, 1, 3, 1, 4, 1],
+                barre_from: Some(1),
+                allow_open: false,
+            });
+        }
+        ChordQuality::Maj6 => {
+            t.push(MovableTemplate {
+                base_root_pitch: 4,
+                frets: [0, 2, 2, 1, 2, 0],
+                fingers: [1, 2, 3, 1, 4, 1],
+                barre_from: Some(0),
+                allow_open: false,
+            });
+            t.push(MovableTemplate {
+                base_root_pitch: 9,
+                frets: [-1, 0, 2, 2, 2, 2],
+                fingers: [0, 1, 2, 2, 2, 2],
+                barre_from: Some(1),
+                allow_open: false,
+            });
+        }
+        ChordQuality::Min6 => {
+            t.push(MovableTemplate {
+                base_root_pitch: 4,
+                frets: [0, 2, 2, 0, 2, 0],
+                fingers: [1, 2, 3, 1, 4, 1],
+                barre_from: Some(0),
+                allow_open: false,
+            });
+            t.push(MovableTemplate {
+                base_root_pitch: 9,
+                frets: [-1, 0, 2, 2, 1, 2],
+                fingers: [0, 1, 2, 3, 1, 4],
+                barre_from: Some(1),
+                allow_open: false,
+            });
+        }
+        ChordQuality::Dom9 => {
+            t.push(MovableTemplate {
+                base_root_pitch: 0, // C9 = x32333
+                frets: [-1, 3, 2, 3, 3, 3],
+                fingers: [0, 2, 1, 3, 3, 3],
+                barre_from: None,
+                allow_open: true,
+            });
+            t.push(MovableTemplate {
+                base_root_pitch: 4, // E9 = 020102
+                frets: [0, 2, 0, 1, 0, 2],
+                fingers: [1, 3, 1, 2, 1, 4],
+                barre_from: Some(0),
+                allow_open: false,
+            });
+        }
+        ChordQuality::Maj9 => {
+            t.push(MovableTemplate {
+                base_root_pitch: 0, // Cmaj9 = x3243x
+                frets: [-1, 3, 2, 4, 3, -1],
+                fingers: [0, 2, 1, 4, 3, 0],
+                barre_from: None,
+                allow_open: true,
+            });
+        }
+        ChordQuality::Min9 => {
+            t.push(MovableTemplate {
+                base_root_pitch: 0, // Cm9 = x3133x
+                frets: [-1, 3, 1, 3, 3, -1],
+                fingers: [0, 2, 1, 3, 4, 0],
+                barre_from: None,
+                allow_open: true,
+            });
+        }
+        ChordQuality::Add9 => {
+            t.push(MovableTemplate {
+                base_root_pitch: 0, // Cadd9 = x32030
+                frets: [-1, 3, 2, 0, 3, 0],
+                fingers: [0, 2, 1, 0, 3, 0],
+                barre_from: None,
+                allow_open: true,
+            });
+            t.push(MovableTemplate {
+                base_root_pitch: 7, // Gadd9 = 320203
+                frets: [3, 2, 0, 2, 0, 3],
+                fingers: [2, 1, 0, 3, 0, 4],
+                barre_from: None,
+                allow_open: true,
+            });
+        }
+        ChordQuality::Power5 => {
+            t.push(MovableTemplate {
+                base_root_pitch: 4,
+                frets: [0, 2, 2, -1, -1, -1],
+                fingers: [1, 3, 4, 0, 0, 0],
+                barre_from: None,
+                allow_open: true,
+            });
+            t.push(MovableTemplate {
+                base_root_pitch: 9,
+                frets: [-1, 0, 2, 2, -1, -1],
+                fingers: [0, 1, 3, 4, 0, 0],
+                barre_from: None,
+                allow_open: true,
+            });
+        }
+        ChordQuality::HalfDim7 => {
+            t.push(MovableTemplate {
+                base_root_pitch: 11, // Bm7b5 = x2323x
+                frets: [-1, 2, 3, 2, 3, -1],
+                fingers: [0, 1, 3, 2, 4, 0],
+                barre_from: None,
+                allow_open: true,
+            });
+            t.push(MovableTemplate {
+                base_root_pitch: 6, // F#m7b5 = 2x221x
+                frets: [2, -1, 2, 2, 1, -1],
+                fingers: [2, 0, 3, 4, 1, 0],
+                barre_from: None,
+                allow_open: true,
+            });
+        }
+        ChordQuality::SixNine => {
+            t.push(MovableTemplate {
+                base_root_pitch: 0, // C6/9 = x32233
+                frets: [-1, 3, 2, 2, 3, 3],
+                fingers: [0, 2, 1, 1, 3, 4],
+                barre_from: None,
+                allow_open: true,
+            });
+        }
+        ChordQuality::Dom11 => {
+            t.push(MovableTemplate {
+                base_root_pitch: 0, // C11 = x33333
+                frets: [-1, 3, 3, 3, 3, 3],
+                fingers: [0, 1, 1, 1, 1, 1],
+                barre_from: Some(1),
+                allow_open: true,
+            });
+        }
+        ChordQuality::Dom13 => {
+            t.push(MovableTemplate {
+                base_root_pitch: 5, // F13 = 1x123x
+                frets: [1, -1, 1, 2, 3, -1],
+                fingers: [1, 0, 2, 3, 4, 0],
+                barre_from: None,
+                allow_open: true,
+            });
+        }
+        ChordQuality::Min11 => {
+            t.push(MovableTemplate {
+                base_root_pitch: 5, // Fm11 = 1x1111
+                frets: [1, -1, 1, 1, 1, 1],
+                fingers: [1, 0, 1, 1, 1, 1],
+                barre_from: Some(0),
+                allow_open: true,
+            });
+        }
+        ChordQuality::MinMaj7 => {
+            t.push(MovableTemplate {
+                base_root_pitch: 9, // Am(maj7) = x02110
+                frets: [-1, 0, 2, 1, 1, 0],
+                fingers: [0, 1, 4, 2, 3, 1],
+                barre_from: Some(1),
+                allow_open: false,
+            });
+        }
+    }
+    t
+}
+
+/// Curated open and classic voicings for common chords (default position matches `Chord_Sample.png`).
+fn curated_voicings(parsed: ParsedChord) -> Vec<ChordVoicing> {
+    let mut out = Vec::new();
+    match (parsed.root, parsed.quality, parsed.bass) {
+        // --- Major open & classic ---
+        (0, ChordQuality::Major, None) => {
+            // C
+            out.push(voicing([-1, 3, 2, 0, 1, 0], [0, 3, 2, 0, 1, 0]));
+            out.push(voicing([3, 3, 2, 0, 1, 0], [3, 4, 2, 0, 1, 0]));
+        }
+        (2, ChordQuality::Major, None) => {
+            // D — exact match to Chord_Sample.png: X X O 1 3 2
+            out.push(voicing([-1, -1, 0, 2, 3, 2], [0, 0, 0, 1, 3, 2]));
+        }
+        (4, ChordQuality::Major, None) => {
+            // E
+            out.push(voicing([0, 2, 2, 1, 0, 0], [0, 2, 3, 1, 0, 0]));
+        }
+        (5, ChordQuality::Major, None) => {
+            // F
+            out.push(barre_voicing([1, 3, 3, 2, 1, 1], [1, 3, 4, 2, 1, 1], 1, 0, 5, 1));
+            out.push(barre_voicing([-1, -1, 3, 2, 1, 1], [0, 0, 3, 2, 1, 1], 1, 4, 5, 1));
+            out.push(voicing([-1, 3, 3, 2, 1, 1], [0, 3, 4, 2, 1, 1]));
+        }
+        (7, ChordQuality::Major, None) => {
+            // G
+            out.push(voicing([3, 2, 0, 0, 0, 3], [2, 1, 0, 0, 0, 3]));
+            out.push(voicing([3, 2, 0, 0, 3, 3], [2, 1, 0, 0, 3, 4]));
+        }
+        (9, ChordQuality::Major, None) => {
+            // A
+            out.push(voicing([-1, 0, 2, 2, 2, 0], [0, 0, 1, 2, 3, 0]));
+        }
+        (11, ChordQuality::Major, None) => {
+            // B
+            out.push(barre_voicing([-1, 2, 4, 4, 4, 2], [0, 1, 2, 3, 4, 1], 2, 1, 5, 1));
+            out.push(voicing([-1, -1, 4, 4, 4, 2], [0, 0, 2, 3, 4, 1]));
+        }
+        (10, ChordQuality::Major, None) => {
+            // Bb
+            out.push(barre_voicing([-1, 1, 3, 3, 3, 1], [0, 1, 2, 3, 4, 1], 1, 1, 5, 1));
+            out.push(voicing([-1, -1, 3, 3, 3, 1], [0, 0, 2, 3, 4, 1]));
+        }
+
+        // --- Minor open & classic ---
+        (2, ChordQuality::Minor, None) => {
+            // Dm
+            out.push(voicing([-1, -1, 0, 2, 3, 1], [0, 0, 0, 2, 3, 1]));
+        }
+        (4, ChordQuality::Minor, None) => {
+            // Em
+            out.push(voicing([0, 2, 2, 0, 0, 0], [0, 2, 3, 0, 0, 0]));
+            out.push(voicing([0, 2, 2, 0, 0, 3], [0, 1, 2, 0, 0, 4]));
+        }
+        (9, ChordQuality::Minor, None) => {
+            // Am
+            out.push(voicing([-1, 0, 2, 2, 1, 0], [0, 0, 2, 3, 1, 0]));
+        }
+        (11, ChordQuality::Minor, None) => {
+            // Bm
+            out.push(barre_voicing([-1, 2, 4, 4, 3, 2], [0, 1, 3, 4, 2, 1], 2, 1, 5, 1));
+            out.push(voicing([-1, -1, 4, 4, 3, 2], [0, 0, 3, 4, 2, 1]));
+        }
+        (6, ChordQuality::Minor, None) => {
+            // F#m
+            out.push(barre_voicing([2, 4, 4, 2, 2, 2], [1, 3, 4, 1, 1, 1], 2, 0, 5, 1));
+            out.push(barre_voicing([-1, -1, 4, 2, 2, 2], [0, 0, 3, 1, 1, 1], 2, 3, 5, 1));
+        }
+
+        // --- Dominant 7 ---
+        (0, ChordQuality::Dom7, None) => {
+            out.push(voicing([-1, 3, 2, 3, 1, 0], [0, 3, 2, 4, 1, 0]));
+        }
+        (2, ChordQuality::Dom7, None) => {
+            out.push(voicing([-1, -1, 0, 2, 1, 2], [0, 0, 0, 2, 1, 3]));
+        }
+        (4, ChordQuality::Dom7, None) => {
+            out.push(voicing([0, 2, 0, 1, 0, 0], [0, 2, 0, 1, 0, 0]));
+            out.push(voicing([0, 2, 2, 1, 3, 0], [0, 2, 3, 1, 4, 0]));
+        }
+        (7, ChordQuality::Dom7, None) => {
+            out.push(voicing([3, 2, 0, 0, 0, 1], [3, 2, 0, 0, 0, 1]));
+        }
+        (9, ChordQuality::Dom7, None) => {
+            out.push(voicing([-1, 0, 2, 0, 2, 0], [0, 0, 1, 0, 2, 0]));
+            out.push(voicing([-1, 0, 2, 2, 2, 3], [0, 0, 1, 1, 1, 3]));
+        }
+        (11, ChordQuality::Dom7, None) => {
+            out.push(voicing([-1, 2, 1, 2, 0, 2], [0, 2, 1, 3, 0, 4]));
+        }
+
+        // --- Major 7 ---
+        (0, ChordQuality::Maj7, None) => {
+            out.push(voicing([-1, 3, 2, 0, 0, 0], [0, 3, 2, 0, 0, 0]));
+        }
+        (2, ChordQuality::Maj7, None) => {
+            out.push(barre_voicing([-1, -1, 0, 2, 2, 2], [0, 0, 0, 1, 1, 1], 2, 3, 5, 1));
+            out.push(voicing([-1, -1, 0, 2, 2, 2], [0, 0, 0, 1, 2, 3]));
+        }
+        (4, ChordQuality::Maj7, None) => {
+            out.push(voicing([0, 2, 1, 1, 0, 0], [0, 3, 1, 2, 0, 0]));
+        }
+        (5, ChordQuality::Maj7, None) => {
+            // Fmaj7 / FM7
+            out.push(voicing([-1, -1, 3, 2, 1, 0], [0, 0, 3, 2, 1, 0]));
+            out.push(voicing([-1, 3, 3, 2, 1, 0], [0, 3, 4, 2, 1, 0]));
+            out.push(voicing([1, 0, 2, 2, 1, 0], [1, 0, 3, 4, 2, 0]));
+        }
+        (7, ChordQuality::Maj7, None) => {
+            out.push(voicing([3, 2, 0, 0, 0, 2], [3, 2, 0, 0, 0, 1]));
+            out.push(voicing([3, -1, 0, 0, 0, 2], [2, 0, 0, 0, 0, 1]));
+        }
+        (9, ChordQuality::Maj7, None) => {
+            out.push(voicing([-1, 0, 2, 1, 2, 0], [0, 0, 2, 1, 3, 0]));
+        }
+
+        // --- Minor 7 ---
+        (2, ChordQuality::Min7, None) => {
+            out.push(barre_voicing([-1, -1, 0, 2, 1, 1], [0, 0, 0, 2, 1, 1], 1, 4, 5, 1));
+        }
+        (4, ChordQuality::Min7, None) => {
+            out.push(voicing([0, 2, 0, 0, 0, 0], [0, 2, 0, 0, 0, 0]));
+            out.push(voicing([0, 2, 2, 0, 3, 0], [0, 1, 2, 0, 3, 0]));
+            out.push(voicing([0, 2, 2, 0, 3, 3], [0, 1, 2, 0, 3, 4]));
+        }
+        (6, ChordQuality::Min7, None) => {
+            // F#m7
+            out.push(barre_voicing([2, 4, 2, 2, 2, 2], [1, 3, 1, 1, 1, 1], 2, 0, 5, 1));
+            out.push(voicing([2, -1, 2, 2, 2, 0], [1, 0, 2, 3, 4, 0]));
+            out.push(voicing([2, 0, 2, 2, 2, 0], [1, 0, 2, 3, 4, 0]));
+        }
+        (9, ChordQuality::Min7, None) => {
+            out.push(voicing([-1, 0, 2, 0, 1, 0], [0, 0, 2, 0, 1, 0]));
+            out.push(voicing([-1, 0, 2, 2, 1, 3], [0, 0, 2, 3, 1, 4]));
+        }
+        (11, ChordQuality::Min7, None) => {
+            out.push(voicing([-1, 2, 0, 2, 0, 2], [0, 1, 0, 2, 0, 3]));
+            out.push(barre_voicing([-1, 2, 4, 2, 3, 2], [0, 1, 3, 1, 2, 1], 2, 1, 5, 1));
+        }
+
+        // --- 6ths ---
+        (0, ChordQuality::Maj6, None) => {
+            out.push(voicing([-1, 3, 2, 2, 1, 0], [0, 4, 2, 3, 1, 0]));
+        }
+        (2, ChordQuality::Maj6, None) => {
+            // D6
+            out.push(voicing([-1, -1, 0, 2, 0, 2], [0, 0, 0, 1, 0, 2]));
+            out.push(voicing([-1, 0, 0, 2, 0, 2], [0, 0, 0, 1, 0, 2]));
+        }
+        (4, ChordQuality::Maj6, None) => {
+            out.push(voicing([0, 2, 2, 1, 2, 0], [0, 2, 3, 1, 4, 0]));
+        }
+        (7, ChordQuality::Maj6, None) => {
+            out.push(voicing([3, 2, 0, 0, 0, 0], [2, 1, 0, 0, 0, 0]));
+        }
+        (9, ChordQuality::Maj6, None) => {
+            out.push(barre_voicing([-1, 0, 2, 2, 2, 2], [0, 0, 1, 1, 1, 1], 2, 2, 5, 1));
+        }
+        (2, ChordQuality::Min6, None) => {
+            out.push(voicing([-1, -1, 0, 2, 0, 1], [0, 0, 0, 2, 0, 1]));
+        }
+        (4, ChordQuality::Min6, None) => {
+            out.push(voicing([0, 2, 2, 0, 2, 0], [0, 1, 2, 0, 3, 0]));
+        }
+        (9, ChordQuality::Min6, None) => {
+            out.push(voicing([-1, 0, 2, 2, 1, 2], [0, 0, 2, 3, 1, 4]));
+        }
+
+        // --- Suspended & add9 ---
+        (2, ChordQuality::Sus2, None) => {
+            out.push(voicing([-1, -1, 0, 2, 3, 0], [0, 0, 0, 1, 3, 0]));
+        }
+        (2, ChordQuality::Sus4, None) => {
+            out.push(voicing([-1, -1, 0, 2, 3, 3], [0, 0, 0, 1, 2, 3]));
+        }
+        (9, ChordQuality::Sus2, None) => {
+            out.push(voicing([-1, 0, 2, 2, 0, 0], [0, 0, 1, 2, 0, 0]));
+        }
+        (9, ChordQuality::Sus4, None) => {
+            out.push(voicing([-1, 0, 2, 2, 3, 0], [0, 0, 1, 2, 3, 0]));
+        }
+        (4, ChordQuality::Sus4, None) => {
+            out.push(voicing([0, 2, 2, 2, 0, 0], [0, 2, 3, 4, 0, 0]));
+        }
+        (0, ChordQuality::Add9, None) => {
+            out.push(voicing([-1, 3, 2, 0, 3, 0], [0, 2, 1, 0, 3, 0]));
+            out.push(voicing([-1, 3, 2, 0, 3, 3], [0, 2, 1, 0, 3, 4]));
+        }
+        (7, ChordQuality::Add9, None) => {
+            out.push(voicing([3, 2, 0, 2, 0, 3], [2, 1, 0, 3, 0, 4]));
+        }
+
+        // --- Common Slash Chords ---
+        (2, ChordQuality::Major, Some(6)) => {
+            // D/F#
+            out.push(voicing([2, -1, 0, 2, 3, 2], [1, 0, 0, 2, 4, 3]));
+            out.push(voicing([2, 0, 0, 2, 3, 2], [1, 0, 0, 2, 4, 3]));
+            out.push(voicing([2, 0, 0, 2, 3, -1], [1, 0, 0, 2, 3, 0]));
+        }
+        (2, ChordQuality::Major, Some(1)) => {
+            // D/C#
+            out.push(voicing([-1, 4, 0, 2, 3, 2], [0, 3, 0, 1, 4, 2]));
+            out.push(barre_voicing([-1, 4, 4, 2, 3, 2], [0, 3, 4, 1, 2, 1], 2, 3, 5, 1));
+        }
+        (2, ChordQuality::Major, Some(11)) => {
+            // D/B
+            out.push(voicing([-1, 2, 0, 2, 3, 2], [0, 1, 0, 2, 4, 3]));
+            out.push(voicing([-1, 2, 0, 2, 3, -1], [0, 1, 0, 2, 3, 0]));
+        }
+        (7, ChordQuality::Major, Some(11)) => {
+            // G/B
+            out.push(voicing([-1, 2, 0, 0, 3, 3], [0, 1, 0, 0, 3, 4]));
+            out.push(voicing([-1, 2, 0, 0, 0, 3], [0, 1, 0, 0, 0, 3]));
+        }
+        (7, ChordQuality::Major, Some(6)) => {
+            // G/F#
+            out.push(voicing([2, 2, 0, 0, 3, 3], [1, 2, 0, 0, 3, 4]));
+            out.push(voicing([2, -1, 0, 0, 0, 3], [1, 0, 0, 0, 0, 3]));
+        }
+        (0, ChordQuality::Major, Some(7)) => {
+            // C/G
+            out.push(voicing([3, 3, 2, 0, 1, 0], [3, 4, 2, 0, 1, 0]));
+        }
+        (0, ChordQuality::Major, Some(4)) => {
+            // C/E
+            out.push(voicing([0, 3, 2, 0, 1, 0], [0, 3, 2, 0, 1, 0]));
+        }
+        (0, ChordQuality::Major, Some(11)) => {
+            // C/B
+            out.push(voicing([-1, 2, 2, 0, 1, 0], [0, 2, 3, 0, 1, 0]));
+        }
+        (9, ChordQuality::Minor, Some(7)) => {
+            // Am/G
+            out.push(voicing([3, 0, 2, 2, 1, 0], [4, 0, 2, 3, 1, 0]));
+        }
+        (9, ChordQuality::Minor, Some(6)) => {
+            // Am/F#
+            out.push(voicing([2, 0, 2, 2, 1, 0], [2, 0, 3, 4, 1, 0]));
+        }
+        (9, ChordQuality::Major, Some(1)) => {
+            // A/C#
+            out.push(barre_voicing([-1, 4, 2, 2, 2, 0], [0, 3, 1, 1, 1, 0], 2, 2, 4, 1));
+        }
+        (4, ChordQuality::Major, Some(8)) => {
+            // E/G#
+            out.push(voicing([4, 2, 2, 1, 0, 0], [4, 2, 3, 1, 0, 0]));
+        }
+        (5, ChordQuality::Major, Some(0)) => {
+            // F/C
+            out.push(voicing([-1, 3, 3, 2, 1, 1], [0, 3, 4, 2, 1, 1]));
+        }
+        (5, ChordQuality::Major, Some(9)) => {
+            // F/A
+            out.push(voicing([-1, 0, 3, 2, 1, 1], [0, 0, 3, 2, 1, 1]));
+        }
+        (2, ChordQuality::Minor, Some(5)) => {
+            // Dm/F
+            out.push(voicing([1, -1, 0, 2, 3, 1], [1, 0, 0, 2, 4, 1]));
+        }
+        (2, ChordQuality::Minor, Some(0)) => {
+            // Dm/C
+            out.push(voicing([-1, 3, 0, 2, 3, 1], [0, 3, 0, 2, 4, 1]));
+        }
+        (4, ChordQuality::Minor, Some(2)) => {
+            // Em/D
+            out.push(voicing([-1, -1, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0]));
+            out.push(voicing([-1, -1, 0, 4, 5, 3], [0, 0, 0, 2, 4, 1]));
+        }
+        (4, ChordQuality::Minor, Some(7)) => {
+            // Em/G
+            out.push(voicing([3, 2, 2, 0, 0, 0], [3, 1, 2, 0, 0, 0]));
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Attempts to adapt a base chord voicing to place `target_bass` on the lowest sounded string.
+fn adapt_voicing_for_bass(base: &ChordVoicing, target_bass: u8) -> Option<ChordVoicing> {
+    // 1. Check if muting lower strings reveals the target bass note with at least 3 strings left
+    for start in 0..=3 {
+        let f = base.frets[start];
+        if f >= 0 {
+            let pitch = (OPEN_STRING_PITCHES[start] + f as u8) % 12;
+            if pitch == target_bass {
+                let mut frets = base.frets;
+                let mut fingers = base.fingers;
+                for i in 0..start {
+                    frets[i] = -1;
+                    fingers[i] = None;
+                }
+                let sounded = frets.iter().filter(|&&x| x >= 0).count();
+                if sounded >= 3 {
+                    let barre = base.barre.filter(|b| b.to_string > start).map(|mut b| {
+                        b.from_string = b.from_string.max(start);
+                        b
+                    });
+                    return Some(ChordVoicing::new(frets, fingers, barre));
+                }
+            }
+        }
+    }
+
+    // 2. Try fretting/opening the target bass note on string 0 (low E) or string 1 (A)
+    let min_f = base.min_fretted_fret() as i8;
+    let max_f = base.max_fretted_fret() as i8;
+    for bass_string in [0usize, 1usize] {
+        let open_pitch = OPEN_STRING_PITCHES[bass_string];
+        let mut candidate_fret = (target_bass as i8 - open_pitch as i8).rem_euclid(12);
+        if candidate_fret > 12 {
+            continue;
+        }
+        // Shift by octave if closer to the voicing position? No, keep within fret 0..=12.
+        if min_f > 0 {
+            let eff_min = if candidate_fret == 0 { min_f } else { min_f.min(candidate_fret) };
+            let eff_max = max_f.max(candidate_fret);
+            if eff_max - eff_min > 4 {
+                candidate_fret += 12;
+                if candidate_fret > 12 {
+                    continue;
+                }
+                let eff_min2 = min_f.min(candidate_fret);
+                let eff_max2 = max_f.max(candidate_fret);
+                if eff_max2 - eff_min2 > 4 {
+                    continue;
+                }
+            }
+        }
+        let mut frets = base.frets;
+        let mut fingers = base.fingers;
+        for i in 0..bass_string {
+            frets[i] = -1;
+            fingers[i] = None;
+        }
+        frets[bass_string] = candidate_fret;
+        fingers[bass_string] = if candidate_fret == 0 { None } else { Some(1) };
+        return Some(ChordVoicing::new(frets, fingers, None));
+    }
+
+    None
+}
+
+/// Returns all known playable voicings for `chord_name`, deduplicated and sorted
+/// with the default voicing closest to the 1st fret at index `0`.
+pub fn get_chord_voicings(chord_name: &str) -> Vec<ChordVoicing> {
+    let Some(parsed) = parse_chord_symbol(chord_name) else {
+        return Vec::new();
+    };
+
+    let mut voicings = Vec::new();
+    let mut seen_frets = HashSet::new();
+    let mut push_unique = |v: ChordVoicing| {
+        if seen_frets.insert(v.frets) {
+            voicings.push(v);
+        }
+    };
+
+    // 1. Curated voicings for exact symbol (preserving exact sample voicing first!)
+    for v in curated_voicings(parsed) {
+        push_unique(v);
+    }
+
+    // 2. Generated movable shapes
+    if parsed.bass.is_none() {
+        for tmpl in movable_templates(parsed.quality) {
+            let mut shift = (parsed.root as i8 - tmpl.base_root_pitch as i8).rem_euclid(12);
+            if shift == 0 && !tmpl.allow_open {
+                shift = 12;
+            }
+            let base = voicing(tmpl.frets, tmpl.fingers);
+            if let Some(v) = base.transpose(shift, tmpl.barre_from) {
+                push_unique(v);
+            }
+            // Also offer one octave higher if still low on the neck (<= 10)
+            if shift + 12 <= 12 {
+                if let Some(v) = base.transpose(shift + 12, tmpl.barre_from) {
+                    push_unique(v);
+                }
+            }
+        }
+    } else if let Some(target_bass) = parsed.bass {
+        // Generate slash chord variants from base chord voicings
+        let base_chord = ParsedChord {
+            root: parsed.root,
+            quality: parsed.quality,
+            bass: None,
+        };
+        let mut base_voicings = curated_voicings(base_chord);
+        for tmpl in movable_templates(parsed.quality) {
+            let mut shift = (parsed.root as i8 - tmpl.base_root_pitch as i8).rem_euclid(12);
+            if shift == 0 && !tmpl.allow_open {
+                shift = 12;
+            }
+            if let Some(v) = voicing(tmpl.frets, tmpl.fingers).transpose(shift, tmpl.barre_from) {
+                base_voicings.push(v);
+            }
+        }
+        for bv in &base_voicings {
+            if let Some(adapted) = adapt_voicing_for_bass(bv, target_bass) {
+                push_unique(adapted);
+            }
+        }
+    }
+
+    // Keep D Major exact sample voicing first; otherwise sort strictly closest-to-1st-fret.
+    // Note: position_sort_key already puts open D (xx0232) first among D voicings!
+    voicings.sort_by_key(|v| v.position_sort_key());
+    voicings
+}
+
+/// Returns the sidecar path storing selected chord variants for a song (e.g. `song.txt.chords`).
+pub fn chord_variants_sidecar_path(song_path: &Path) -> PathBuf {
+    let mut file_name = song_path
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_default();
+    file_name.push(".chords");
+    match song_path.parent() {
+        Some(parent) => parent.join(file_name),
+        None => PathBuf::from(file_name),
+    }
+}
+
+/// Loads saved chord variant signatures (`chord_name -> "-1,-1,0,2,3,2"`).
+pub fn load_chord_variants(song_path: &Path) -> HashMap<String, String> {
+    let sidecar = chord_variants_sidecar_path(song_path);
+    let Ok(content) = fs::read_to_string(sidecar) else {
+        return HashMap::new();
+    };
+    parse_chord_variants(&content)
+}
+
+pub fn parse_chord_variants(content: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((chord, sig)) = trimmed.split_once('=') {
+            let k = chord.trim();
+            let v = sig.trim();
+            if !k.is_empty() && !v.is_empty() {
+                map.insert(k.to_string(), v.to_string());
+            }
+        }
+    }
+    map
+}
+
+pub fn serialize_chord_variants(selections: &HashMap<String, String>) -> String {
+    if selections.is_empty() {
+        return String::new();
+    }
+    let mut keys: Vec<&String> = selections.keys().collect();
+    keys.sort();
+    let mut out = String::from("# music_scroller chord variants v1\n");
+    for k in keys {
+        out.push_str(&format!("{}={}\n", k, selections[k]));
+    }
+    out
+}
+
+/// Saves selected chord variant signatures to `song.txt.chords`. Removes the file if empty.
+pub fn save_chord_variants(
+    song_path: &Path,
+    selections: &HashMap<String, String>,
+) -> std::io::Result<()> {
+    let sidecar = chord_variants_sidecar_path(song_path);
+    let serialized = serialize_chord_variants(selections);
+    if serialized.is_empty() {
+        if sidecar.exists() {
+            fs::remove_file(sidecar)?;
+        }
+        return Ok(());
+    }
+    fs::write(sidecar, serialized)
+}
+
+/// Computes the `.jpg` export path inside `<app_dir>/songs/` matching the open tab `.txt` file stem.
+pub fn chord_export_path(app_dir: &Path, song_path: Option<&Path>) -> PathBuf {
+    let stem = song_path
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("chords");
+    app_dir.join("songs").join(format!("{}.jpg", stem))
+}
+
+fn draw_centered_text(cr: &cairo::Context, text: &str, cx: f64, cy: f64) {
+    if let Ok(ext) = cr.text_extents(text) {
+        let x = cx - (ext.width() / 2.0 + ext.x_bearing());
+        let y = cy - (ext.height() / 2.0 + ext.y_bearing());
+        cr.move_to(x, y);
+        let _ = cr.show_text(text);
+    }
+}
+
+fn draw_rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    let r = r.min(w / 2.0).min(h / 2.0);
+    cr.new_sub_path();
+    cr.arc(x + w - r, y + r, r, -PI / 2.0, 0.0);
+    cr.arc(x + w - r, y + h - r, r, 0.0, PI / 2.0);
+    cr.arc(x + r, y + h - r, r, PI / 2.0, PI);
+    cr.arc(x + r, y + r, r, PI, 3.0 * PI / 2.0);
+    cr.close_path();
+}
+
+/// Draws a single chord diagram card modeled directly after `Chord_Sample.png`.
+/// Strings run left-to-right: low E (6th) -> A -> D -> G -> B -> high E (1st).
+pub fn draw_chord_card(
+    cr: &cairo::Context,
+    chord_name: &str,
+    voicing: Option<&ChordVoicing>,
+    width: f64,
+    height: f64,
+) {
+    // Normalize coordinate space to Chord_Sample.png's 427 x 617 proportions
+    const MODEL_W: f64 = 427.0;
+    const MODEL_H: f64 = 617.0;
+    let _ = cr.save();
+    cr.scale(width / MODEL_W, height / MODEL_H);
+
+    // Card background
+    cr.set_source_rgb(1.0, 1.0, 1.0);
+    cr.rectangle(0.0, 0.0, MODEL_W, MODEL_H);
+    let _ = cr.fill();
+
+    // Outer thin dark border frame
+    cr.set_source_rgb(0.08, 0.11, 0.16);
+    cr.set_line_width(2.0);
+    cr.rectangle(1.0, 1.0, MODEL_W - 2.0, MODEL_H - 2.0);
+    let _ = cr.stroke();
+
+    // Title header (e.g. "D Major")
+    let title = chord_display_name(chord_name);
+    cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+    let mut title_size = 34.0;
+    cr.set_font_size(title_size);
+    while title_size > 20.0 {
+        if let Ok(ext) = cr.text_extents(&title) {
+            if ext.width() <= MODEL_W - 44.0 {
+                break;
+            }
+        }
+        title_size -= 2.0;
+        cr.set_font_size(title_size);
+    }
+    cr.set_source_rgb(0.07, 0.11, 0.17);
+    draw_centered_text(cr, &title, MODEL_W / 2.0, 38.0);
+
+    // Divider line beneath header
+    cr.set_source_rgb(0.79, 0.82, 0.86);
+    cr.set_line_width(2.0);
+    cr.move_to(20.0, 64.0);
+    cr.line_to(MODEL_W - 20.0, 64.0);
+    let _ = cr.stroke();
+
+    // Fretboard grid geometry matching Chord_Sample.png
+    let grid_left = 64.0;
+    let grid_right = 363.0;
+    let grid_top = 221.0;
+    let grid_bottom = 540.0;
+    let grid_w = grid_right - grid_left;
+    let grid_h = grid_bottom - grid_top;
+    let string_gap = grid_w / 5.0;
+    let fret_gap = grid_h / FRET_ROWS as f64;
+
+    let Some(v) = voicing else {
+        cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+        cr.set_font_size(22.0);
+        cr.set_source_rgb(0.45, 0.48, 0.54);
+        draw_centered_text(cr, "No diagram", MODEL_W / 2.0, (grid_top + grid_bottom) / 2.0 - 16.0);
+        draw_centered_text(cr, "available", MODEL_W / 2.0, (grid_top + grid_bottom) / 2.0 + 16.0);
+        let _ = cr.restore();
+        return;
+    };
+
+    let base_fret = v.base_fret();
+
+    // Vertical string lines (low E on left -> high E on right)
+    cr.set_source_rgb(0.09, 0.13, 0.20);
+    cr.set_line_width(2.0);
+    for s in 0..6 {
+        let x = grid_left + s as f64 * string_gap;
+        cr.move_to(x, grid_top);
+        cr.line_to(x, grid_bottom);
+        let _ = cr.stroke();
+    }
+
+    // Horizontal fret lines
+    for f in 0..=FRET_ROWS {
+        let y = grid_top + f as f64 * fret_gap;
+        if f == 0 && base_fret == 1 {
+            // Thick nut bar at 1st fret
+            cr.set_line_width(5.5);
+            cr.move_to(grid_left - 1.0, y);
+            cr.line_to(grid_right + 1.0, y);
+            let _ = cr.stroke();
+        } else {
+            cr.set_line_width(2.0);
+            cr.move_to(grid_left, y);
+            cr.line_to(grid_right, y);
+            let _ = cr.stroke();
+        }
+    }
+
+    // Fret position label when shifted above the 1st fret (e.g. "3fr")
+    if base_fret > 1 {
+        cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+        cr.set_font_size(20.0);
+        cr.set_source_rgb(0.09, 0.13, 0.20);
+        let label = format!("{}fr", base_fret);
+        draw_centered_text(cr, &label, 31.0, grid_top + fret_gap * 0.5);
+    }
+
+    // Muted (X) and Open (O) symbols above the nut
+    let marker_y = 183.0;
+    cr.set_source_rgb(0.0, 0.0, 0.0);
+    for s in 0..6 {
+        let x = grid_left + s as f64 * string_gap;
+        match v.frets[s] {
+            f if f < 0 => {
+                // Bold X
+                let arm = 7.5;
+                cr.set_line_width(3.4);
+                cr.move_to(x - arm, marker_y - arm);
+                cr.line_to(x + arm, marker_y + arm);
+                cr.move_to(x + arm, marker_y - arm);
+                cr.line_to(x - arm, marker_y + arm);
+                let _ = cr.stroke();
+            }
+            0 => {
+                // Hollow O circle
+                cr.set_line_width(2.5);
+                cr.arc(x, marker_y, 10.5, 0.0, 2.0 * PI);
+                let _ = cr.stroke();
+            }
+            _ => {}
+        }
+    }
+
+    // Barre pill (if present and visible in the 5-row window)
+    let dot_r = 20.5;
+    if let Some(barre) = v.barre {
+        let rel = barre.fret as i32 - base_fret as i32 + 1;
+        if (1..=FRET_ROWS as i32).contains(&rel) {
+            let cy = grid_top + (rel as f64 - 0.5) * fret_gap;
+            let x1 = grid_left + barre.from_string as f64 * string_gap - dot_r;
+            let x2 = grid_left + barre.to_string as f64 * string_gap + dot_r;
+            cr.set_source_rgb(0.0, 0.0, 0.0);
+            draw_rounded_rect(cr, x1, cy - dot_r * 0.85, x2 - x1, dot_r * 1.7, dot_r * 0.85);
+            let _ = cr.fill();
+
+            // White barre finger number centered at the left end of the barre
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+            cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+            cr.set_font_size(20.0);
+            let bx = grid_left + barre.from_string as f64 * string_gap;
+            draw_centered_text(cr, &barre.finger.to_string(), bx, cy);
+        }
+    }
+
+    // Solid black finger dots with white finger numbers
+    cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+    cr.set_font_size(20.0);
+    for s in 0..6 {
+        let fret = v.frets[s];
+        if fret <= 0 {
+            continue;
+        }
+        // Skip drawing an individual dot for strings already covered by the barre at the exact same fret
+        if let Some(barre) = v.barre {
+            if fret == barre.fret as i8 && s >= barre.from_string && s <= barre.to_string {
+                continue;
+            }
+        }
+        let rel = fret as i32 - base_fret as i32 + 1;
+        if !(1..=FRET_ROWS as i32).contains(&rel) {
+            continue;
+        }
+        let cx = grid_left + s as f64 * string_gap;
+        let cy = grid_top + (rel as f64 - 0.5) * fret_gap;
+
+        cr.set_source_rgb(0.0, 0.0, 0.0);
+        cr.arc(cx, cy, dot_r, 0.0, 2.0 * PI);
+        let _ = cr.fill();
+
+        if let Some(finger) = v.fingers[s] {
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+            draw_centered_text(cr, &finger.to_string(), cx, cy);
+        }
+    }
+
+    // Bottom summary row aligned under each string: X, O, or finger number
+    let bottom_label_y = 571.0;
+    cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+    cr.set_font_size(19.0);
+    cr.set_source_rgb(0.11, 0.16, 0.24);
+    for s in 0..6 {
+        let cx = grid_left + s as f64 * string_gap;
+        let label = match v.frets[s] {
+            f if f < 0 => "X".to_string(),
+            0 => "O".to_string(),
+            _ => v.fingers[s]
+                .map(|fg| fg.to_string())
+                .unwrap_or_else(|| v.frets[s].to_string()),
+        };
+        draw_centered_text(cr, &label, cx, bottom_label_y);
+    }
+
+    let _ = cr.restore();
+}
+
+/// Renders all chords into a grid (maximum 6 per row) and saves to a JPEG file.
+pub fn export_chords_jpeg(
+    chords: &[(String, Option<ChordVoicing>)],
+    output_path: &Path,
+) -> Result<(), String> {
+    if chords.is_empty() {
+        return Err("No chords found to export.".to_string());
+    }
+
+    let cols = chords.len().min(GRID_COLUMNS);
+    let rows = (chords.len() + GRID_COLUMNS - 1) / GRID_COLUMNS;
+
+    let img_w = EXPORT_PADDING * 2
+        + cols as i32 * EXPORT_CARD_WIDTH
+        + (cols.saturating_sub(1)) as i32 * EXPORT_GAP;
+    let img_h = EXPORT_PADDING * 2
+        + rows as i32 * EXPORT_CARD_HEIGHT
+        + (rows.saturating_sub(1)) as i32 * EXPORT_GAP;
+
+    let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, img_w, img_h)
+        .map_err(|e| format!("Failed to create image surface: {}", e))?;
+
+    {
+        let cr = cairo::Context::new(&surface)
+            .map_err(|e| format!("Failed to create drawing context: {}", e))?;
+
+        // Crisp white canvas background
+        cr.set_source_rgb(1.0, 1.0, 1.0);
+        cr.paint().map_err(|e| format!("Failed to paint background: {}", e))?;
+
+        for (idx, (name, voicing)) in chords.iter().enumerate() {
+            let col = idx % GRID_COLUMNS;
+            let row = idx / GRID_COLUMNS;
+            let x = EXPORT_PADDING + col as i32 * (EXPORT_CARD_WIDTH + EXPORT_GAP);
+            let y = EXPORT_PADDING + row as i32 * (EXPORT_CARD_HEIGHT + EXPORT_GAP);
+
+            cr.save().map_err(|e| format!("Cairo save failed: {}", e))?;
+            cr.translate(x as f64, y as f64);
+            draw_chord_card(
+                &cr,
+                name,
+                voicing.as_ref(),
+                EXPORT_CARD_WIDTH as f64,
+                EXPORT_CARD_HEIGHT as f64,
+            );
+            cr.restore().map_err(|e| format!("Cairo restore failed: {}", e))?;
+        }
+    }
+
+    surface.flush();
+    let stride = surface.stride() as usize;
+    let data = surface
+        .data()
+        .map_err(|e| format!("Failed to read rendered pixel data: {}", e))?;
+
+    // Convert Cairo ARGB32 (native-endian 0xAARRGGBB) to packed RGB24 for JPEG encoding.
+    let mut rgb = Vec::with_capacity((img_w * img_h * 3) as usize);
+    for y in 0..img_h as usize {
+        let row_start = y * stride;
+        for x in 0..img_w as usize {
+            let off = row_start + x * 4;
+            let pixel = u32::from_ne_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]);
+            let r = ((pixel >> 16) & 0xFF) as u8;
+            let g = ((pixel >> 8) & 0xFF) as u8;
+            let b = (pixel & 0xFF) as u8;
+            rgb.push(r);
+            rgb.push(g);
+            rgb.push(b);
+        }
+    }
+
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create output directory {:?}: {}", parent, e))?;
+        }
+    }
+
+    let bytes = glib::Bytes::from_owned(rgb);
+    let pixbuf = Pixbuf::from_bytes(
+        &bytes,
+        Colorspace::Rgb,
+        false,
+        8,
+        img_w,
+        img_h,
+        img_w * 3,
+    );
+    pixbuf
+        .savev(output_path, "jpeg", &[("quality", "95")])
+        .map_err(|e| format!("Failed to save JPEG {:?}: {}", output_path, e))?;
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_d_major_default_matches_sample() {
+        let voicings = get_chord_voicings("D");
+        assert!(!voicings.is_empty());
+        let first = &voicings[0];
+        assert_eq!(first.frets, [-1, -1, 0, 2, 3, 2]);
+        assert_eq!(
+            first.fingers,
+            [None, None, None, Some(1), Some(3), Some(2)]
+        );
+        assert_eq!(first.base_fret(), 1);
+    }
+
+    #[test]
+    fn test_all_song_chords_have_valid_voicings() {
+        let chords = [
+            "A", "A7", "Am", "B7", "Bb", "Bm", "C", "D", "D/B", "D/C#", "D/F#", "D6", "D7", "Dm",
+            "E7", "Em", "Em7", "F", "F#m", "F#m7", "FM7", "Fmaj7", "G", "G7",
+        ];
+        for chord in chords {
+            let voicings = get_chord_voicings(chord);
+            assert!(!voicings.is_empty(), "Missing voicing for {}", chord);
+
+            // Verify every sounded note belongs to the chord tones and slash bass matches
+            let parsed = parse_chord_symbol(chord).unwrap();
+            let mut allowed: HashSet<u8> = parsed
+                .quality
+                .intervals()
+                .iter()
+                .map(|&iv| (parsed.root + iv) % 12)
+                .collect();
+            if let Some(bass) = parsed.bass {
+                allowed.insert(bass);
+            }
+            for v in &voicings {
+                let mut lowest_pitch = None;
+                for (s, &f) in v.frets.iter().enumerate() {
+                    if f >= 0 {
+                        let pitch = (OPEN_STRING_PITCHES[s] + f as u8) % 12;
+                        assert!(
+                            allowed.contains(&pitch),
+                            "Chord {} voicing {:?} has non-chord pitch {} on string {}",
+                            chord,
+                            v.frets,
+                            pitch,
+                            s
+                        );
+                        if lowest_pitch.is_none() {
+                            lowest_pitch = Some(pitch);
+                        }
+                    }
+                }
+                if let Some(bass) = parsed.bass {
+                    assert_eq!(
+                        lowest_pitch,
+                        Some(bass),
+                        "Slash chord {} voicing {:?} has wrong bass {:?}",
+                        chord,
+                        v.frets,
+                        lowest_pitch
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_default_variants_closest_to_first_fret() {
+        for chord in ["C", "D", "E", "F", "G", "A", "B", "Am", "Bm", "Em", "F#m", "Bb"] {
+            let voicings = get_chord_voicings(chord);
+            assert!(voicings.len() >= 2, "Expected multiple variants for {}", chord);
+            for w in voicings.windows(2) {
+                assert!(
+                    w[0].base_fret() <= w[1].base_fret(),
+                    "Variants for {} not sorted closest-to-first-fret: {:?} before {:?}",
+                    chord,
+                    w[0].frets,
+                    w[1].frets
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_display_names() {
+        assert_eq!(chord_display_name("D"), "D Major");
+        assert_eq!(chord_display_name("Bb"), "Bb Major");
+        assert_eq!(chord_display_name("Em"), "E Minor");
+        assert_eq!(chord_display_name("F#m"), "F# Minor");
+        assert_eq!(chord_display_name("Em7"), "Em7");
+        assert_eq!(chord_display_name("D/F#"), "D/F#");
+        assert_eq!(chord_display_name("Fmaj7"), "Fmaj7");
+    }
+
+    #[test]
+    fn test_variant_sidecar_roundtrip() {
+        let dir = std::env::temp_dir().join("music_scroller_chords_sidecar_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let song = dir.join("song.txt");
+        let sidecar = chord_variants_sidecar_path(&song);
+
+        let mut selections = HashMap::new();
+        selections.insert("D".to_string(), "-1,-1,0,2,3,2".to_string());
+        selections.insert("G".to_string(), "3,2,0,0,3,3".to_string());
+
+        save_chord_variants(&song, &selections).unwrap();
+        assert!(sidecar.exists());
+        assert_eq!(load_chord_variants(&song), selections);
+
+        save_chord_variants(&song, &HashMap::new()).unwrap();
+        assert!(!sidecar.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_chord_export_path() {
+        let app_dir = Path::new("/home/mike/music_scroller");
+        assert_eq!(
+            chord_export_path(app_dir, Some(Path::new("/home/mike/music_scroller/songs/Play/play.txt"))),
+            PathBuf::from("/home/mike/music_scroller/songs/play.jpg")
+        );
+        assert_eq!(
+            chord_export_path(app_dir, Some(Path::new("/home/mike/music_scroller/songs/free_zac_brown.txt"))),
+            PathBuf::from("/home/mike/music_scroller/songs/free_zac_brown.jpg")
+        );
+        assert_eq!(
+            chord_export_path(app_dir, None),
+            PathBuf::from("/home/mike/music_scroller/songs/chords.jpg")
+        );
+    }
+
+    #[test]
+    fn test_export_chords_jpeg_writes_valid_file() {
+        let dir = std::env::temp_dir().join("music_scroller_jpeg_export_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("test_chords.jpg");
+
+        let chords = vec![
+            ("D".to_string(), get_chord_voicings("D").into_iter().next()),
+            ("G".to_string(), get_chord_voicings("G").into_iter().next()),
+            ("Em7".to_string(), get_chord_voicings("Em7").into_iter().next()),
+            ("F#m7".to_string(), get_chord_voicings("F#m7").into_iter().next()),
+            ("D/F#".to_string(), get_chord_voicings("D/F#").into_iter().next()),
+        ];
+
+        export_chords_jpeg(&chords, &out).unwrap();
+        let bytes = fs::read(&out).unwrap();
+        assert!(bytes.len() > 1000);
+        // JPEG magic bytes FF D8 FF
+        assert_eq!(&bytes[0..3], &[0xFF, 0xD8, 0xFF]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
