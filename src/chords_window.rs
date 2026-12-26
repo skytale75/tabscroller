@@ -1,7 +1,7 @@
 use crate::chords::{
-    chord_export_path, draw_chord_card, export_chords_jpeg, get_chord_voicings,
-    load_chord_variants, save_chord_variants, ChordVoicing, GRID_COLUMNS, PREVIEW_CARD_HEIGHT,
-    PREVIEW_CARD_WIDTH,
+    chord_export_path, draw_chord_card, ensure_chord_variant_jpeg, export_chords_jpeg,
+    get_chord_voicings, load_chord_variants, save_chord_variants, ChordVoicing, GRID_COLUMNS,
+    PREVIEW_CARD_HEIGHT, PREVIEW_CARD_WIDTH,
 };
 use crate::parser::extract_unique_chords;
 
@@ -27,7 +27,7 @@ struct ChordsState {
     app_dir: PathBuf,
     song_path: Option<PathBuf>,
     entries: Vec<ChordEntry>,
-    saved_selections: HashMap<String, String>,
+    saved_selections: Rc<RefCell<HashMap<String, String>>>,
 }
 
 impl ChordsState {
@@ -42,15 +42,29 @@ impl ChordsState {
             .collect()
     }
 
+    fn cache_selected_chords(&self) {
+        for entry in &self.entries {
+            let idx = entry.selected_index.get();
+            let voicing = entry.voicings.get(idx);
+            if let Err(e) =
+                ensure_chord_variant_jpeg(&self.app_dir, &entry.name, idx, voicing)
+            {
+                eprintln!("Error caching chord image for {}: {}", entry.name, e);
+            }
+        }
+    }
+
     fn export_path(&self) -> PathBuf {
         chord_export_path(&self.app_dir, self.song_path.as_deref())
     }
 
     fn persist_selection(&mut self, chord_name: &str, voicing: &ChordVoicing) {
         self.saved_selections
+            .borrow_mut()
             .insert(chord_name.to_string(), voicing.signature());
         if let Some(ref song_path) = self.song_path {
-            if let Err(e) = save_chord_variants(song_path, &self.saved_selections) {
+            let snapshot = self.saved_selections.borrow().clone();
+            if let Err(e) = save_chord_variants(song_path, &snapshot) {
                 eprintln!("Error saving chord variants for {:?}: {}", song_path, e);
             }
         }
@@ -71,6 +85,7 @@ impl ChordsWindow {
     pub fn new(
         parent: &ApplicationWindow,
         app_dir: PathBuf,
+        shared_selections: Rc<RefCell<HashMap<String, String>>>,
         get_song_snapshot: Rc<dyn Fn() -> (String, Option<PathBuf>)>,
     ) -> Rc<Self> {
         let window = Window::builder()
@@ -135,7 +150,7 @@ impl ChordsWindow {
 
         let export_button = Button::builder()
             .label("Export")
-            .tooltip_text("Export chord diagrams as JPEG in the songs directory")
+            .tooltip_text("Export chord diagrams as JPEG next to the song file")
             .build();
         export_button.add_css_class("suggested-action");
         bottom_bar.append(&export_button);
@@ -152,7 +167,7 @@ impl ChordsWindow {
             app_dir,
             song_path: None,
             entries: Vec::new(),
-            saved_selections: HashMap::new(),
+            saved_selections: shared_selections,
         }));
 
         let cw = Rc::new(Self {
@@ -332,7 +347,7 @@ impl ChordsWindow {
             let mut state = self.state.borrow_mut();
             state.song_path = song_path;
             state.entries = entries;
-            state.saved_selections = saved_selections;
+            *state.saved_selections.borrow_mut() = saved_selections;
         }
 
         let status = if has_chords {
@@ -347,7 +362,11 @@ impl ChordsWindow {
     }
 
     fn perform_export(&self, output_path: &PathBuf) {
-        let items = self.state.borrow().current_export_items();
+        let items = {
+            let state = self.state.borrow();
+            state.cache_selected_chords();
+            state.current_export_items()
+        };
         match export_chords_jpeg(&items, output_path) {
             Ok(()) => {
                 let msg = format!("Saved: {}", output_path.display());
@@ -388,7 +407,11 @@ impl ChordsWindow {
         let path_c = output_path.clone();
         dialog.choose(Some(&self.window), gio::Cancellable::NONE, move |result| {
             if matches!(result, Ok(1)) {
-                let items = state_c.borrow().current_export_items();
+                let items = {
+                    let state = state_c.borrow();
+                    state.cache_selected_chords();
+                    state.current_export_items()
+                };
                 match export_chords_jpeg(&items, &path_c) {
                     Ok(()) => {
                         let msg = format!("Overwrote: {}", path_c.display());

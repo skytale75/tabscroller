@@ -724,6 +724,27 @@ fn movable_templates(quality: ChordQuality) -> Vec<MovableTemplate> {
                 barre_from: None,
                 allow_open: true,
             });
+            t.push(MovableTemplate {
+                base_root_pitch: 0, // Cm9 = x31333
+                frets: [-1, 3, 1, 3, 3, 3],
+                fingers: [0, 2, 1, 3, 3, 3],
+                barre_from: None,
+                allow_open: true,
+            });
+            t.push(MovableTemplate {
+                base_root_pitch: 4, // Em9-shape barre = 131113 (Fm9)
+                frets: [0, 2, 0, 0, 0, 2],
+                fingers: [1, 3, 1, 1, 1, 4],
+                barre_from: Some(0),
+                allow_open: false,
+            });
+            t.push(MovableTemplate {
+                base_root_pitch: 4, // D-string root m9 = xx3143 (Fm9)
+                frets: [-1, -1, 2, 0, 3, 2],
+                fingers: [0, 0, 2, 1, 4, 3],
+                barre_from: None,
+                allow_open: false,
+            });
         }
         ChordQuality::Add9 => {
             t.push(MovableTemplate {
@@ -1014,6 +1035,17 @@ fn curated_voicings(parsed: ParsedChord) -> Vec<ChordVoicing> {
             out.push(voicing([3, 2, 0, 2, 0, 3], [2, 1, 0, 3, 0, 4]));
         }
 
+        // --- Minor 9 ---
+        (4, ChordQuality::Min9, None) => {
+            // Em9: E, G, B, D, F#
+            out.push(voicing([0, 2, 0, 0, 0, 2], [0, 1, 0, 0, 0, 2]));
+            out.push(voicing([0, 2, 0, 0, 3, 2], [0, 1, 0, 0, 3, 2]));
+            out.push(voicing([0, 2, 2, 0, 3, 2], [0, 1, 2, 0, 4, 3]));
+            out.push(voicing([0, 2, 4, 0, 3, 0], [0, 1, 3, 0, 2, 0]));
+            out.push(voicing([-1, -1, 2, 0, 3, 2], [0, 0, 1, 0, 3, 2]));
+            out.push(voicing([0, 7, 5, 7, 7, 0], [0, 2, 1, 3, 4, 0]));
+        }
+
         // --- Common Slash Chords ---
         (2, ChordQuality::Major, Some(6)) => {
             // D/F#
@@ -1301,14 +1333,20 @@ pub fn save_chord_variants(
     fs::write(sidecar, serialized)
 }
 
-/// Computes the `.jpg` export path inside `<app_dir>/songs/` matching the open tab `.txt` file stem.
+/// Computes the `.jpg` export path next to the open song `.txt` file,
+/// falling back to `<app_dir>/songs/chords.jpg` when no song file is open.
 pub fn chord_export_path(app_dir: &Path, song_path: Option<&Path>) -> PathBuf {
     let stem = song_path
         .and_then(|p| p.file_stem())
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("chords");
-    app_dir.join("songs").join(format!("{}.jpg", stem))
+    let target_dir = song_path
+        .and_then(|p| p.parent())
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| app_dir.join("songs"));
+    target_dir.join(format!("{}.jpg", stem))
 }
 
 fn draw_centered_text(cr: &cairo::Context, text: &str, cx: f64, cy: f64) {
@@ -1536,6 +1574,156 @@ pub fn draw_chord_card(
     let _ = cr.restore();
 }
 
+fn save_surface_to_jpeg(
+    surface: &mut cairo::ImageSurface,
+    img_w: i32,
+    img_h: i32,
+    output_path: &Path,
+) -> Result<(), String> {
+    surface.flush();
+    let stride = surface.stride() as usize;
+    let data = surface
+        .data()
+        .map_err(|e| format!("Failed to read rendered pixel data: {}", e))?;
+
+    // Convert Cairo ARGB32 (native-endian 0xAARRGGBB) to packed RGB24 for JPEG encoding.
+    let mut rgb = Vec::with_capacity((img_w * img_h * 3) as usize);
+    for y in 0..img_h as usize {
+        let row_start = y * stride;
+        for x in 0..img_w as usize {
+            let off = row_start + x * 4;
+            let pixel = u32::from_ne_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]);
+            let r = ((pixel >> 16) & 0xFF) as u8;
+            let g = ((pixel >> 8) & 0xFF) as u8;
+            let b = (pixel & 0xFF) as u8;
+            rgb.push(r);
+            rgb.push(g);
+            rgb.push(b);
+        }
+    }
+
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create output directory {:?}: {}", parent, e))?;
+        }
+    }
+
+    let bytes = glib::Bytes::from_owned(rgb);
+    let pixbuf = Pixbuf::from_bytes(
+        &bytes,
+        Colorspace::Rgb,
+        false,
+        8,
+        img_w,
+        img_h,
+        img_w * 3,
+    );
+    pixbuf
+        .savev(output_path, "jpeg", &[("quality", "95")])
+        .map_err(|e| format!("Failed to save JPEG {:?}: {}", output_path, e))?;
+
+    Ok(())
+}
+
+/// Returns the cached filename for a single chord variant, e.g. `D_V_1.jpg` or `F#m_V_3.jpg`.
+/// Path separators (such as `/` in `D/F#`) are replaced with `_`.
+pub fn chord_cache_filename(chord_name: &str, variant_index_0based: usize) -> String {
+    let safe: String = chord_name
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | '\0' => '_',
+            other => other,
+        })
+        .collect();
+    format!("{}_V_{}.jpg", safe, variant_index_0based + 1)
+}
+
+/// Returns `<app_dir>/chords/<chord>_V_<n>.jpg` for the given chord and 0-based variant index.
+pub fn chord_cache_path(app_dir: &Path, chord_name: &str, variant_index_0based: usize) -> PathBuf {
+    app_dir
+        .join("chords")
+        .join(chord_cache_filename(chord_name, variant_index_0based))
+}
+
+/// Resolves the selected variant index (0-based) and voicing for `chord_name`,
+/// falling back to the default variant closest to the 1st fret (index 0).
+pub fn resolve_chord_variant(
+    chord_name: &str,
+    saved_selections: &HashMap<String, String>,
+) -> (usize, Option<ChordVoicing>) {
+    let voicings = get_chord_voicings(chord_name);
+    if voicings.is_empty() {
+        return (0, None);
+    }
+    let idx = saved_selections
+        .get(chord_name)
+        .and_then(|sig| voicings.iter().position(|v| v.signature() == *sig))
+        .unwrap_or(0);
+    let voicing = voicings.get(idx).cloned();
+    (idx, voicing)
+}
+
+/// Ensures `<app_dir>/chords/<chord>_V_<n>.jpg` exists on disk, generating it only if missing.
+pub fn ensure_chord_variant_jpeg(
+    app_dir: &Path,
+    chord_name: &str,
+    variant_index_0based: usize,
+    voicing: Option<&ChordVoicing>,
+) -> Result<PathBuf, String> {
+    let path = chord_cache_path(app_dir, chord_name, variant_index_0based);
+    if path.exists() {
+        return Ok(path);
+    }
+
+    let img_w = EXPORT_CARD_WIDTH;
+    let img_h = EXPORT_CARD_HEIGHT;
+    let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, img_w, img_h)
+        .map_err(|e| format!("Failed to create image surface: {}", e))?;
+
+    {
+        let cr = cairo::Context::new(&surface)
+            .map_err(|e| format!("Failed to create drawing context: {}", e))?;
+        draw_chord_card(&cr, chord_name, voicing, img_w as f64, img_h as f64);
+    }
+
+    save_surface_to_jpeg(&mut surface, img_w, img_h, &path)?;
+    Ok(path)
+}
+
+/// Computes `(left, top)` overlay margins for a hover popup positioned above or below the pointer,
+/// depending on available vertical real estate, and clamped horizontally within the container.
+pub fn compute_hover_popup_position(
+    pointer_x: f64,
+    pointer_y: f64,
+    area_w: f64,
+    area_h: f64,
+    popup_w: f64,
+    popup_h: f64,
+) -> (i32, i32) {
+    let pad = 8.0;
+    let gap = 14.0;
+
+    let space_below = area_h - pointer_y - gap - pad;
+    let space_above = pointer_y - gap - pad;
+
+    let top = if space_below >= popup_h {
+        pointer_y + gap
+    } else if space_above >= popup_h {
+        pointer_y - gap - popup_h
+    } else if space_below >= space_above {
+        (area_h - popup_h - pad).max(pad)
+    } else {
+        pad
+    };
+
+    let max_left = (area_w - popup_w - pad).max(pad);
+    let left = (pointer_x - popup_w / 2.0).clamp(pad, max_left);
+
+    (left.round() as i32, top.round() as i32)
+}
+
 /// Renders all chords into a grid (maximum 6 per row) and saves to a JPEG file.
 pub fn export_chords_jpeg(
     chords: &[(String, Option<ChordVoicing>)],
@@ -1585,50 +1773,7 @@ pub fn export_chords_jpeg(
         }
     }
 
-    surface.flush();
-    let stride = surface.stride() as usize;
-    let data = surface
-        .data()
-        .map_err(|e| format!("Failed to read rendered pixel data: {}", e))?;
-
-    // Convert Cairo ARGB32 (native-endian 0xAARRGGBB) to packed RGB24 for JPEG encoding.
-    let mut rgb = Vec::with_capacity((img_w * img_h * 3) as usize);
-    for y in 0..img_h as usize {
-        let row_start = y * stride;
-        for x in 0..img_w as usize {
-            let off = row_start + x * 4;
-            let pixel = u32::from_ne_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]);
-            let r = ((pixel >> 16) & 0xFF) as u8;
-            let g = ((pixel >> 8) & 0xFF) as u8;
-            let b = (pixel & 0xFF) as u8;
-            rgb.push(r);
-            rgb.push(g);
-            rgb.push(b);
-        }
-    }
-
-    if let Some(parent) = output_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create output directory {:?}: {}", parent, e))?;
-        }
-    }
-
-    let bytes = glib::Bytes::from_owned(rgb);
-    let pixbuf = Pixbuf::from_bytes(
-        &bytes,
-        Colorspace::Rgb,
-        false,
-        8,
-        img_w,
-        img_h,
-        img_w * 3,
-    );
-    pixbuf
-        .savev(output_path, "jpeg", &[("quality", "95")])
-        .map_err(|e| format!("Failed to save JPEG {:?}: {}", output_path, e))?;
-
-    Ok(())
+    save_surface_to_jpeg(&mut surface, img_w, img_h, output_path)
 }
 
 #[cfg(test)]
@@ -1646,6 +1791,48 @@ mod tests {
             [None, None, None, Some(1), Some(3), Some(2)]
         );
         assert_eq!(first.base_fret(), 1);
+    }
+
+    #[test]
+    fn test_em9_has_multiple_valid_voicings() {
+        let voicings = get_chord_voicings("Em9");
+        assert!(
+            voicings.len() >= 6,
+            "Expected at least 6 Em9 voicings, got {}",
+            voicings.len()
+        );
+        assert_eq!(voicings[0].base_fret(), 1);
+
+        let allowed: HashSet<u8> = [4, 7, 11, 2, 6].into_iter().collect(); // E, G, B, D, F#
+        for v in &voicings {
+            for (s, &f) in v.frets.iter().enumerate() {
+                if f >= 0 {
+                    let pitch = (OPEN_STRING_PITCHES[s] + f as u8) % 12;
+                    assert!(
+                        allowed.contains(&pitch),
+                        "Em9 voicing {:?} has non-chord pitch {} on string {}",
+                        v.frets,
+                        pitch,
+                        s
+                    );
+                }
+            }
+        }
+        let frets: Vec<[i8; 6]> = voicings.iter().map(|v| v.frets).collect();
+        for expected in [
+            [0, 2, 0, 0, 0, 2],
+            [0, 2, 0, 0, 3, 2],
+            [0, 2, 2, 0, 3, 2],
+            [0, 2, 4, 0, 3, 0],
+            [-1, 7, 5, 7, 7, -1],
+        ] {
+            assert!(
+                frets.contains(&expected),
+                "Missing Em9 voicing {:?} in {:?}",
+                expected,
+                frets
+            );
+        }
     }
 
     #[test]
@@ -1756,7 +1943,7 @@ mod tests {
         let app_dir = Path::new("/home/mike/music_scroller");
         assert_eq!(
             chord_export_path(app_dir, Some(Path::new("/home/mike/music_scroller/songs/Play/play.txt"))),
-            PathBuf::from("/home/mike/music_scroller/songs/play.jpg")
+            PathBuf::from("/home/mike/music_scroller/songs/Play/play.jpg")
         );
         assert_eq!(
             chord_export_path(app_dir, Some(Path::new("/home/mike/music_scroller/songs/free_zac_brown.txt"))),
@@ -1790,5 +1977,77 @@ mod tests {
         assert_eq!(&bytes[0..3], &[0xFF, 0xD8, 0xFF]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_chord_cache_filename_and_path() {
+        assert_eq!(chord_cache_filename("D", 0), "D_V_1.jpg");
+        assert_eq!(chord_cache_filename("F#m", 2), "F#m_V_3.jpg");
+        assert_eq!(chord_cache_filename("D/F#", 0), "D_F#_V_1.jpg");
+        assert_eq!(
+            chord_cache_path(Path::new("/home/mike/music_scroller"), "Em9", 1),
+            PathBuf::from("/home/mike/music_scroller/chords/Em9_V_2.jpg")
+        );
+    }
+
+    #[test]
+    fn test_ensure_chord_variant_jpeg_caches_without_regenerating() {
+        let dir = std::env::temp_dir().join("music_scroller_chord_cache_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let voicing = get_chord_voicings("D").into_iter().next();
+        let path = ensure_chord_variant_jpeg(&dir, "D", 0, voicing.as_ref()).unwrap();
+        assert_eq!(path, dir.join("chords").join("D_V_1.jpg"));
+        let bytes = fs::read(&path).unwrap();
+        assert!(bytes.len() > 1000);
+        assert_eq!(&bytes[0..3], &[0xFF, 0xD8, 0xFF]);
+
+        // Sentinel content must remain intact (no regeneration when file already exists)
+        fs::write(&path, b"cached").unwrap();
+        let path2 = ensure_chord_variant_jpeg(&dir, "D", 0, voicing.as_ref()).unwrap();
+        assert_eq!(path2, path);
+        assert_eq!(fs::read(&path2).unwrap(), b"cached");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_chord_variant_default_and_saved() {
+        let mut saved = HashMap::new();
+        let (idx_default, v_default) = resolve_chord_variant("G", &saved);
+        assert_eq!(idx_default, 0);
+        assert!(v_default.is_some());
+
+        let voicings = get_chord_voicings("G");
+        assert!(voicings.len() >= 2);
+        saved.insert("G".to_string(), voicings[1].signature());
+        let (idx_saved, v_saved) = resolve_chord_variant("G", &saved);
+        assert_eq!(idx_saved, 1);
+        assert_eq!(v_saved.as_ref(), Some(&voicings[1]));
+
+        // Unknown saved signature falls back to default index 0
+        saved.insert("G".to_string(), "9,9,9,9,9,9".to_string());
+        let (idx_fallback, _) = resolve_chord_variant("G", &saved);
+        assert_eq!(idx_fallback, 0);
+    }
+
+    #[test]
+    fn test_compute_hover_popup_position() {
+        // Enough room below -> place below pointer
+        let (x, y) = compute_hover_popup_position(500.0, 100.0, 1000.0, 700.0, 186.0, 269.0);
+        assert_eq!(x, 407);
+        assert_eq!(y, 114);
+
+        // Near bottom -> place above pointer
+        let (x2, y2) = compute_hover_popup_position(500.0, 600.0, 1000.0, 700.0, 186.0, 269.0);
+        assert_eq!(x2, 407);
+        assert_eq!(y2, 317);
+
+        // Near right & left edges -> clamp horizontally
+        let (xl, _) = compute_hover_popup_position(10.0, 100.0, 1000.0, 700.0, 186.0, 269.0);
+        assert_eq!(xl, 8);
+        let (xr, _) = compute_hover_popup_position(990.0, 100.0, 1000.0, 700.0, 186.0, 269.0);
+        assert_eq!(xr, 806);
     }
 }

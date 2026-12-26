@@ -1,7 +1,7 @@
 TIME: 4:23
 BPM: 102
 TRACK: House at Pooh Corner.mp3
-CC: HouseAtPoohCorner.jpg
+CC: House at Pooh Corner.jpg
 
 Tuning: E A D G B E
 Capo: 2

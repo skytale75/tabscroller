@@ -105,10 +105,10 @@ pub fn parse_loop_bounds(
 
 /// Parses metadata and scroll markers from text content.
 pub fn parse_song_content(content: &str) -> ParsedSong {
-    let bpm_re = Regex::new(r"(?m)^BPM:\s*(\d+)").unwrap();
-    let track_re = Regex::new(r"(?m)^TRACK:\s*(.+)").unwrap();
-    let cc_re = Regex::new(r"(?m)^CC(?::\s*|\s+)(.+)").unwrap();
-    let time_re = Regex::new(r"(?m)^TIME:\s*(\d+(?::\d{1,2})?)[ \t]*\r?$").unwrap();
+    let bpm_re = Regex::new(r"(?m)^BPM:[ \t]*(\d+)").unwrap();
+    let track_re = Regex::new(r"(?m)^TRACK:[ \t]*([^\r\n]+)").unwrap();
+    let cc_re = Regex::new(r"(?m)^CC(?::[ \t]*|[ \t]+)([^\r\n]+)").unwrap();
+    let time_re = Regex::new(r"(?m)^TIME:[ \t]*(\d+(?::\d{1,2})?)[ \t]*\r?$").unwrap();
     let marker_re = Regex::new(r"#:\s*(.*)").unwrap();
 
     let bpm = bpm_re
@@ -119,7 +119,8 @@ pub fn parse_song_content(content: &str) -> ParsedSong {
     let track = track_re
         .captures(content)
         .and_then(|c| c.get(1))
-        .map(|m| m.as_str().trim().to_string());
+        .map(|m| m.as_str().trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let cc = cc_re
         .captures(content)
@@ -306,6 +307,53 @@ pub fn extract_unique_chords(text: &str) -> Vec<String> {
     chords
 }
 
+/// Returns the chord symbol at character column `char_col` inside `line`,
+/// or `None` if `line` is not a chord line or `char_col` is not over a chord token.
+pub fn chord_at_line_column(line: &str, char_col: usize) -> Option<String> {
+    let clean_line = line.trim_end_matches(['\r', '\n']);
+    if !is_chord_line(clean_line) {
+        return None;
+    }
+
+    let mut col = 0usize;
+    let mut chars = clean_line.char_indices().peekable();
+    while let Some(&(start_byte, ch)) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            col += 1;
+            continue;
+        }
+        let token_start_col = col;
+        let mut end_byte = start_byte + ch.len_utf8();
+        chars.next();
+        col += 1;
+        while let Some(&(b, c)) = chars.peek() {
+            if c.is_whitespace() {
+                break;
+            }
+            end_byte = b + c.len_utf8();
+            chars.next();
+            col += 1;
+        }
+        let token_end_col = col; // exclusive
+
+        if char_col >= token_start_col && char_col < token_end_col {
+            let raw_token = &clean_line[start_byte..end_byte];
+            let unwrapped = raw_token.trim_matches(|c| matches!(c, '(' | ')' | ','));
+            if unwrapped.is_empty() || is_chord_separator_token(unwrapped) {
+                return None;
+            }
+            let chord = clean_chord_token(raw_token);
+            if !chord.is_empty() && chord_token_regex().is_match(chord) {
+                return Some(chord.to_string());
+            }
+            return None;
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,6 +458,16 @@ CC: HouseAtPoohCorner.jpg\n";
     }
 
     #[test]
+    fn test_blank_metadata_headers_do_not_bleed_across_lines() {
+        let content = "CC: Drive.jpg\nTIME:\nBPM:\nTRACK:\nTUNING:\nCAPO:\n";
+        let parsed = parse_song_content(content);
+        assert_eq!(parsed.cc, Some("Drive.jpg".to_string()));
+        assert_eq!(parsed.total_time_seconds, None);
+        assert_eq!(parsed.bpm, None);
+        assert_eq!(parsed.track, None);
+    }
+
+    #[test]
     fn test_is_chord_line_matches_real_songs() {
         let chord_lines = [
             "G",
@@ -492,5 +550,27 @@ D  D/C#  D/B  A /
             extract_unique_chords(text),
             vec!["D", "Em7", "F#m7", "G", "Em", "F#m", "Bm", "A", "C", "Dm", "Fmaj7", "D/C#", "D/B"]
         );
+    }
+
+    #[test]
+    fn test_chord_at_line_column() {
+        let line = "   D/F#    (Em7)   |   G   N.C.   A/";
+        assert_eq!(chord_at_line_column(line, 0), None);
+        assert_eq!(chord_at_line_column(line, 2), None);
+        assert_eq!(chord_at_line_column(line, 3), Some("D/F#".to_string()));
+        assert_eq!(chord_at_line_column(line, 6), Some("D/F#".to_string()));
+        assert_eq!(chord_at_line_column(line, 7), None);
+        assert_eq!(chord_at_line_column(line, 11), Some("Em7".to_string()));
+        assert_eq!(chord_at_line_column(line, 15), Some("Em7".to_string()));
+        assert_eq!(chord_at_line_column(line, 19), None); // '|'
+        assert_eq!(chord_at_line_column(line, 23), Some("G".to_string()));
+        assert_eq!(chord_at_line_column(line, 27), None); // 'N.C.'
+        assert_eq!(chord_at_line_column(line, 34), Some("A".to_string()));
+        assert_eq!(chord_at_line_column(line, 40), None); // past end
+
+        // Non-chord lines must never return a chord
+        assert_eq!(chord_at_line_column("Am I wrong", 0), None);
+        assert_eq!(chord_at_line_column("BPM: 102", 0), None);
+        assert_eq!(chord_at_line_column("[Verse]", 1), None);
     }
 }

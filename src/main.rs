@@ -5,30 +5,38 @@ mod formatting;
 mod parser;
 
 use audio::{get_audio_duration_seconds, AudioManager};
+use chords::{
+    compute_hover_popup_position, ensure_chord_variant_jpeg, load_chord_variants,
+    resolve_chord_variant, PREVIEW_CARD_HEIGHT, PREVIEW_CARD_WIDTH,
+};
 use formatting::{
     default_config_path, load_chord_color, load_formatting_sidecar, load_metronome_volume,
     normalize_ranges, rgba_channels_to_hex, save_chord_color, save_formatting_sidecar,
     save_metronome_volume, FormatKind, FormatRange,
 };
 use parser::{
-    find_chord_line_byte_ranges, format_seconds_to_time, parse_loop_bounds, parse_song_content,
-    parse_time_to_seconds, ScrollEvent,
+    chord_at_line_column, find_chord_line_byte_ranges, format_seconds_to_time, parse_loop_bounds,
+    parse_song_content, parse_time_to_seconds, ScrollEvent,
 };
 
 use gtk4::gdk;
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::glib::translate::IntoGlib;
+use gtk4::graphene;
 use gtk4::pango;
 use gtk4::prelude::*;
 use gtk4::{
-    Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, ColorDialog,
-    ColorDialogButton, CssProvider, DropDown, Entry, EventControllerKey, FileDialog, FileFilter,
-    HeaderBar, Label, MenuButton, Orientation, Popover, PositionType, PropagationPhase, Scale,
-    ScrolledWindow, Separator, TextBuffer, TextIter, TextTag, TextView, ToggleButton, WrapMode,
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, ColorDialog,
+    ColorDialogButton, ContentFit, CssProvider, DropDown, Entry, EventControllerKey,
+    EventControllerMotion, FileDialog, FileFilter, Frame, GestureClick, HeaderBar, Label,
+    MenuButton, Orientation, Overlay, Picture, Popover, PositionType, PropagationPhase, Scale,
+    ScrolledWindow, Separator, TextBuffer, TextIter, TextTag, TextView, TextWindowType,
+    ToggleButton, WrapMode,
 };
 use regex::Regex;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -78,6 +86,10 @@ pub struct Widgets {
     pub is_updating_total_time: Rc<Cell<bool>>,
     pub is_updating_mp3: Rc<Cell<bool>>,
     pub chords_window: Rc<RefCell<Option<Rc<chords_window::ChordsWindow>>>>,
+    pub selected_chord_variants: Rc<RefCell<HashMap<String, String>>>,
+    pub hover_timer: Rc<RefCell<Option<glib::SourceId>>>,
+    pub hover_anchor: Rc<Cell<Option<(f64, f64)>>>,
+    pub hover_popup: Frame,
 }
 
 pub struct AppState {
@@ -162,6 +174,13 @@ togglebutton.format-btn:checked {
     background-color: #89b4fa;
     color: #1e1e2e;
 }
+
+frame.chord-hover-popup {
+    background-color: #ffffff;
+    border: 1px solid #141c29;
+    border-radius: 4px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+}
 ";
 
 fn main() -> glib::ExitCode {
@@ -195,20 +214,48 @@ fn build_ui(app: &Application) {
 
     // 3. HeaderBar
     let header_bar = HeaderBar::new();
+    let new_file_btn = Button::builder()
+        .label("New")
+        .tooltip_text("Create New Song File (Ctrl+N)")
+        .build();
     let open_btn = Button::builder().label("Open").tooltip_text("Open Song File (Ctrl+O)").build();
     let save_btn = Button::builder().label("Save").tooltip_text("Save File (Ctrl+S)").build();
     let save_as_btn = Button::builder().label("Save As").tooltip_text("Save File As (Ctrl+Shift+S)").build();
     let header_reload_btn = Button::builder().label("Reload").tooltip_text("Reload File (Ctrl+R)").build();
 
+    header_bar.pack_start(&new_file_btn);
     header_bar.pack_start(&open_btn);
     header_bar.pack_start(&save_btn);
     header_bar.pack_start(&save_as_btn);
     header_bar.pack_start(&header_reload_btn);
     window.set_titlebar(Some(&header_bar));
 
-    // 4. Main vertical layout
+    // 4. Main vertical layout wrapped in an Overlay so chord hover previews can float above/below toolbars
     let root_box = GtkBox::new(Orientation::Vertical, 0);
-    window.set_child(Some(&root_box));
+    let root_overlay = Overlay::new();
+    root_overlay.set_child(Some(&root_box));
+
+    let hover_picture = Picture::builder()
+        .can_shrink(true)
+        .content_fit(ContentFit::Contain)
+        .width_request(PREVIEW_CARD_WIDTH as i32)
+        .height_request(PREVIEW_CARD_HEIGHT as i32)
+        .can_target(false)
+        .can_focus(false)
+        .build();
+    let hover_popup = Frame::builder()
+        .child(&hover_picture)
+        .halign(Align::Start)
+        .valign(Align::Start)
+        .visible(false)
+        .can_target(false)
+        .can_focus(false)
+        .build();
+    hover_popup.add_css_class("chord-hover-popup");
+    root_overlay.add_overlay(&hover_popup);
+    root_overlay.set_measure_overlay(&hover_popup, false);
+
+    window.set_child(Some(&root_overlay));
 
     // --- Top Toolbar (Controls) ---
     let toolbar_box = GtkBox::new(Orientation::Horizontal, 6);
@@ -585,6 +632,10 @@ fn build_ui(app: &Application) {
         is_updating_total_time,
         is_updating_mp3,
         chords_window: Rc::new(RefCell::new(None)),
+        selected_chord_variants: Rc::new(RefCell::new(HashMap::new())),
+        hover_timer: Rc::new(RefCell::new(None)),
+        hover_anchor: Rc::new(Cell::new(None)),
+        hover_popup: hover_popup.clone(),
     };
 
     let mut audio = AudioManager::new();
@@ -785,6 +836,14 @@ fn build_ui(app: &Application) {
         apply_syntax_highlighting(&wid_font);
     });
 
+    // New file
+    let state_new = state.clone();
+    let wid_new = widgets.clone();
+    let upd_new = is_updating_slider.clone();
+    new_file_btn.connect_clicked(move |_| {
+        new_file_dialog(&state_new, &wid_new, &upd_new);
+    });
+
     // Open file
     let state_open = state.clone();
     let wid_open = widgets.clone();
@@ -861,7 +920,12 @@ fn build_ui(app: &Application) {
         let cw = {
             let mut slot = wid_chords.chords_window.borrow_mut();
             slot.get_or_insert_with(|| {
-                chords_window::ChordsWindow::new(&wid_chords.window, get_app_dir(), get_snapshot.clone())
+                chords_window::ChordsWindow::new(
+                    &wid_chords.window,
+                    get_app_dir(),
+                    Rc::clone(&wid_chords.selected_chord_variants),
+                    get_snapshot.clone(),
+                )
             })
             .clone()
         };
@@ -935,6 +999,7 @@ fn build_ui(app: &Application) {
     let tv_key_controller = EventControllerKey::new();
     tv_key_controller.set_propagation_phase(PropagationPhase::Capture);
     tv_key_controller.connect_key_pressed(move |_ctrl, keyval, _keycode, modifier| {
+        hide_chord_hover(&wid_tv_key);
         let ctrl_only = modifier.contains(gdk::ModifierType::CONTROL_MASK)
             && !modifier.contains(gdk::ModifierType::ALT_MASK)
             && !modifier.contains(gdk::ModifierType::SHIFT_MASK);
@@ -954,14 +1019,137 @@ fn build_ui(app: &Application) {
     });
     text_view.add_controller(tv_key_controller);
 
-    // Keyboard shortcuts (Ctrl+S for save, Ctrl+Shift+S for save as, Ctrl+O for open, Ctrl+R for reload, Left/Right arrow for rewind/forward)
+    // Chord hover preview: show cached chord JPEG after 1s hover, hide on move/leave/click/scroll
+    let motion_controller = EventControllerMotion::new();
+    let wid_motion = widgets.clone();
+    let overlay_motion = root_overlay.clone();
+    let pic_motion = hover_picture.clone();
+    motion_controller.connect_motion(move |_ctrl, x, y| {
+        // Ignore synthetic motion events from GTK relayout/cursor-blink at the same pointer spot
+        if let Some((ax, ay)) = wid_motion.hover_anchor.get() {
+            if (x - ax).abs() < 3.0 && (y - ay).abs() < 3.0 {
+                return;
+            }
+        }
+        hide_chord_hover(&wid_motion);
+
+        let tv = &wid_motion.text_view;
+        let (bx, by) = tv.window_to_buffer_coords(TextWindowType::Widget, x as i32, y as i32);
+        let Some(iter) = tv.iter_at_location(bx, by) else {
+            return;
+        };
+        let loc = tv.iter_location(&iter);
+        let char_w = loc.width().max(8);
+        if bx < loc.x() - 2
+            || bx > loc.x() + char_w + 2
+            || by < loc.y()
+            || by > loc.y() + loc.height()
+        {
+            return;
+        }
+
+        let line_idx = iter.line();
+        let char_col = iter.line_offset().max(0) as usize;
+        let buf = tv.buffer();
+        let Some(line_start) = buf.iter_at_line(line_idx) else {
+            return;
+        };
+        let mut line_end = line_start;
+        if !line_end.ends_line() {
+            line_end.forward_to_line_end();
+        }
+        let line_text = buf.text(&line_start, &line_end, false);
+        let Some(chord_name) = chord_at_line_column(&line_text, char_col) else {
+            return;
+        };
+
+        let pt = tv
+            .compute_point(&overlay_motion, &graphene::Point::new(x as f32, y as f32))
+            .map(|p| (p.x() as f64, p.y() as f64))
+            .unwrap_or((x, y));
+
+        let timer_slot = Rc::clone(&wid_motion.hover_timer);
+        let popup_c = wid_motion.hover_popup.clone();
+        let pic_c = pic_motion.clone();
+        let overlay_c = overlay_motion.clone();
+        let variants_c = Rc::clone(&wid_motion.selected_chord_variants);
+
+        let source_id = glib::timeout_add_local_once(Duration::from_secs(1), move || {
+            *timer_slot.borrow_mut() = None;
+
+            let (variant_idx, voicing) = {
+                let saved = variants_c.borrow();
+                resolve_chord_variant(&chord_name, &saved)
+            };
+            if voicing.is_none() {
+                return;
+            }
+            let jpg_path = match ensure_chord_variant_jpeg(
+                &get_app_dir(),
+                &chord_name,
+                variant_idx,
+                voicing.as_ref(),
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("Error generating hover chord image for {}: {}", chord_name, e);
+                    return;
+                }
+            };
+
+            pic_c.set_filename(Some(&jpg_path));
+            let (left, top) = compute_hover_popup_position(
+                pt.0,
+                pt.1,
+                overlay_c.width() as f64,
+                overlay_c.height() as f64,
+                PREVIEW_CARD_WIDTH,
+                PREVIEW_CARD_HEIGHT,
+            );
+            popup_c.set_margin_start(left);
+            popup_c.set_margin_top(top);
+            popup_c.set_visible(true);
+        });
+        *wid_motion.hover_timer.borrow_mut() = Some(source_id);
+        wid_motion.hover_anchor.set(Some((x, y)));
+    });
+
+    let wid_leave = widgets.clone();
+    motion_controller.connect_leave(move |ctrl| {
+        if !ctrl.contains_pointer() {
+            hide_chord_hover(&wid_leave);
+        }
+    });
+    text_view.add_controller(motion_controller);
+
+    let click_controller = GestureClick::new();
+    click_controller.set_propagation_phase(PropagationPhase::Capture);
+    let wid_click = widgets.clone();
+    click_controller.connect_pressed(move |_g, _n, _x, _y| {
+        hide_chord_hover(&wid_click);
+    });
+    text_view.add_controller(click_controller);
+
+    let wid_vscroll = widgets.clone();
+    scrolled_window.vadjustment().connect_value_changed(move |_| {
+        hide_chord_hover(&wid_vscroll);
+    });
+    let wid_hscroll = widgets.clone();
+    scrolled_window.hadjustment().connect_value_changed(move |_| {
+        hide_chord_hover(&wid_hscroll);
+    });
+
+    // Keyboard shortcuts (Ctrl+N for new file, Ctrl+S for save, Ctrl+Shift+S for save as, Ctrl+O for open, Ctrl+R for reload, Left/Right arrow for rewind/forward)
     let state_key = state.clone();
     let wid_key = widgets.clone();
     let upd_key = is_updating_slider.clone();
     let key_controller = EventControllerKey::new();
     key_controller.connect_key_pressed(move |_ctrl, keyval, _keycode, modifier| {
         if modifier.contains(gdk::ModifierType::CONTROL_MASK) {
-            if keyval == gdk::Key::s || keyval == gdk::Key::S {
+            if keyval == gdk::Key::n || keyval == gdk::Key::N {
+                new_file_dialog(&state_key, &wid_key, &upd_key);
+                return glib::Propagation::Stop;
+            } else if keyval == gdk::Key::s || keyval == gdk::Key::S {
                 if modifier.contains(gdk::ModifierType::SHIFT_MASK) {
                     save_file_as(&state_key, &wid_key);
                 } else {
@@ -1850,12 +2038,23 @@ fn apply_mp3_path_change(
     }
 }
 
+fn hide_chord_hover(widgets: &Widgets) {
+    if let Some(id) = widgets.hover_timer.borrow_mut().take() {
+        id.remove();
+    }
+    widgets.hover_anchor.set(None);
+    if widgets.hover_popup.is_visible() {
+        widgets.hover_popup.set_visible(false);
+    }
+}
+
 fn load_file_content(
     path: &Path,
     state_rc: &Rc<RefCell<AppState>>,
     widgets: &Widgets,
     is_updating_slider: &Rc<Cell<bool>>,
 ) {
+    hide_chord_hover(widgets);
     match std::fs::read_to_string(path) {
         Ok(content) => {
             stop_loop(state_rc, widgets);
@@ -1983,6 +2182,9 @@ fn load_file_content(
                 state.scroll_events = parsed.scroll_events;
             }
 
+            // Load remembered chord variants for hover previews
+            *widgets.selected_chord_variants.borrow_mut() = load_chord_variants(path);
+
             // Keep an open Chords window synchronized with the newly loaded song
             if let Some(cw) = widgets.chords_window.borrow().as_ref() {
                 if cw.is_visible() {
@@ -2079,6 +2281,150 @@ fn resolve_mp3_path(track: &str, song_dir: Option<&Path>) -> PathBuf {
 /// Resolves an image filename from a `CC:` line or entry box using the same default search locations.
 fn resolve_image_path(image: &str, song_dir: Option<&Path>) -> PathBuf {
     resolve_asset_path(image, song_dir, "Pictures")
+}
+
+/// Validates a new song name and returns `(song_dir, song_txt_path)` inside `<app_dir>/songs/`.
+fn resolve_new_song_paths(app_dir: &Path, raw_name: &str) -> Result<(PathBuf, PathBuf), &'static str> {
+    let trimmed = raw_name.trim();
+    let name = if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".txt") {
+        trimmed[..trimmed.len() - 4].trim()
+    } else {
+        trimmed
+    };
+
+    if name.is_empty() {
+        return Err("Please enter a song name.");
+    }
+    if name == "." || name == ".." || name.contains('/') || name.contains('\\') || name.contains('\0') {
+        return Err("Song name cannot contain path separators or be '.' / '..'.");
+    }
+
+    let song_dir = app_dir.join("songs").join(name);
+    let song_file = song_dir.join(format!("{}.txt", name));
+    Ok((song_dir, song_file))
+}
+
+fn new_song_template(song_name: &str) -> String {
+    format!("CC: {}.jpg\nTIME:\nBPM:\nTRACK:\nTUNING:\nCAPO:\n", song_name)
+}
+
+fn new_file_dialog(
+    state_rc: &Rc<RefCell<AppState>>,
+    widgets: &Widgets,
+    is_updating_slider: &Rc<Cell<bool>>,
+) {
+    let dialog = gtk4::Window::builder()
+        .title("New Song File")
+        .transient_for(&widgets.window)
+        .modal(true)
+        .resizable(false)
+        .default_width(380)
+        .build();
+
+    let content = GtkBox::new(Orientation::Vertical, 10);
+    content.set_margin_start(16);
+    content.set_margin_end(16);
+    content.set_margin_top(16);
+    content.set_margin_bottom(16);
+
+    let prompt_label = Label::new(Some("Song name:"));
+    prompt_label.set_halign(gtk4::Align::Start);
+    content.append(&prompt_label);
+
+    let name_entry = Entry::builder()
+        .placeholder_text("e.g. Drive")
+        .activates_default(true)
+        .hexpand(true)
+        .build();
+    content.append(&name_entry);
+
+    let error_label = Label::new(None);
+    error_label.set_halign(gtk4::Align::Start);
+    error_label.set_wrap(true);
+    error_label.set_visible(false);
+    content.append(&error_label);
+
+    let button_row = GtkBox::new(Orientation::Horizontal, 8);
+    button_row.set_halign(gtk4::Align::End);
+    button_row.set_margin_top(6);
+
+    let cancel_btn = Button::builder().label("Cancel").build();
+    let create_btn = Button::builder().label("Create").build();
+    create_btn.add_css_class("suggested-action");
+    button_row.append(&cancel_btn);
+    button_row.append(&create_btn);
+    content.append(&button_row);
+
+    dialog.set_child(Some(&content));
+    dialog.set_default_widget(Some(&create_btn));
+
+    let dlg_cancel = dialog.clone();
+    cancel_btn.connect_clicked(move |_| {
+        dlg_cancel.close();
+    });
+
+    let dlg_key = dialog.clone();
+    let key_ctrl = EventControllerKey::new();
+    key_ctrl.connect_key_pressed(move |_ctrl, keyval, _keycode, _modifier| {
+        if keyval == gdk::Key::Escape {
+            dlg_key.close();
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    dialog.add_controller(key_ctrl);
+
+    let state_c = state_rc.clone();
+    let wid_c = widgets.clone();
+    let upd_c = is_updating_slider.clone();
+    let entry_c = name_entry.clone();
+    let err_c = error_label.clone();
+    let dlg_c = dialog.clone();
+    create_btn.connect_clicked(move |_| {
+        let raw_name = entry_c.text();
+        let (song_dir, song_file) = match resolve_new_song_paths(&get_app_dir(), &raw_name) {
+            Ok(paths) => paths,
+            Err(msg) => {
+                err_c.set_text(msg);
+                err_c.set_visible(true);
+                return;
+            }
+        };
+
+        if song_file.exists() {
+            err_c.set_text(&format!(
+                "A song file already exists at:\n{}",
+                song_file.display()
+            ));
+            err_c.set_visible(true);
+            return;
+        }
+
+        if let Err(e) = std::fs::create_dir_all(&song_dir) {
+            err_c.set_text(&format!("Failed to create folder: {}", e));
+            err_c.set_visible(true);
+            return;
+        }
+
+        let song_name = song_file
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| raw_name.trim().to_string());
+        let template = new_song_template(&song_name);
+        if let Err(e) = std::fs::write(&song_file, template) {
+            err_c.set_text(&format!("Failed to create file: {}", e));
+            err_c.set_visible(true);
+            return;
+        }
+
+        println!("Created new song file: {:?}", song_file);
+        load_file_content(&song_file, &state_c, &wid_c, &upd_c);
+        wid_c.text_view.grab_focus();
+        dlg_c.close();
+    });
+
+    name_entry.grab_focus();
+    dialog.present();
 }
 
 fn open_file(
@@ -2319,6 +2665,47 @@ fn open_image_with_xdg(state_rc: &Rc<RefCell<AppState>>, widgets: &Widgets) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_resolve_new_song_paths() {
+        let app_dir = Path::new("/home/mike/music_scroller");
+        assert_eq!(
+            resolve_new_song_paths(app_dir, "Drive"),
+            Ok((
+                PathBuf::from("/home/mike/music_scroller/songs/Drive"),
+                PathBuf::from("/home/mike/music_scroller/songs/Drive/Drive.txt"),
+            ))
+        );
+        assert_eq!(
+            resolve_new_song_paths(app_dir, "  My Song  "),
+            Ok((
+                PathBuf::from("/home/mike/music_scroller/songs/My Song"),
+                PathBuf::from("/home/mike/music_scroller/songs/My Song/My Song.txt"),
+            ))
+        );
+        assert_eq!(
+            resolve_new_song_paths(app_dir, "Drive.txt"),
+            Ok((
+                PathBuf::from("/home/mike/music_scroller/songs/Drive"),
+                PathBuf::from("/home/mike/music_scroller/songs/Drive/Drive.txt"),
+            ))
+        );
+        assert!(resolve_new_song_paths(app_dir, "").is_err());
+        assert!(resolve_new_song_paths(app_dir, "   ").is_err());
+        assert!(resolve_new_song_paths(app_dir, ".txt").is_err());
+        assert!(resolve_new_song_paths(app_dir, ".").is_err());
+        assert!(resolve_new_song_paths(app_dir, "..").is_err());
+        assert!(resolve_new_song_paths(app_dir, "a/b").is_err());
+        assert!(resolve_new_song_paths(app_dir, "a\\b").is_err());
+    }
+
+    #[test]
+    fn test_new_song_template() {
+        assert_eq!(
+            new_song_template("Drive"),
+            "CC: Drive.jpg\nTIME:\nBPM:\nTRACK:\nTUNING:\nCAPO:\n"
+        );
+    }
 
     #[test]
     fn test_get_app_dir() {
