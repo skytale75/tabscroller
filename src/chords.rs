@@ -1,12 +1,18 @@
 use gtk4::cairo;
 use gtk4::gdk_pixbuf::{Colorspace, Pixbuf};
 use gtk4::glib;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+#[cfg(test)]
+use std::collections::HashSet;
 use std::f64::consts::PI;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
+
+const COMPLETE_CHORD_DATA: &str = include_str!("../chords.complete.json");
 
 /// Standard tuning pitch classes (C=0 .. B=11) from low E (left) to high E (right).
+#[cfg(test)]
 const OPEN_STRING_PITCHES: [u8; 6] = [4, 9, 2, 7, 11, 4];
 
 const FRET_ROWS: usize = 5;
@@ -83,6 +89,7 @@ impl ChordVoicing {
     }
 
     /// Fret span between lowest and highest fretted notes.
+    #[cfg(test)]
     pub fn fret_span(&self) -> u8 {
         let min_f = self.min_fretted_fret();
         let max_f = self.max_fretted_fret();
@@ -94,11 +101,13 @@ impl ChordVoicing {
     }
 
     /// Number of muted strings.
+    #[cfg(test)]
     pub fn muted_count(&self) -> usize {
         self.frets.iter().filter(|&&f| f < 0).count()
     }
 
     /// Number of open strings.
+    #[cfg(test)]
     pub fn open_count(&self) -> usize {
         self.frets.iter().filter(|&&f| f == 0).count()
     }
@@ -113,6 +122,7 @@ impl ChordVoicing {
     }
 
     /// Returns the sort key placing open / closest-to-1st-fret voicings first.
+    #[cfg(test)]
     fn position_sort_key(&self) -> (u8, u8, u8, usize, i8) {
         let base = self.base_fret();
         let min_f = self.min_fretted_fret();
@@ -130,6 +140,7 @@ impl ChordVoicing {
 
     /// Transposes all fretted (and optionally open) notes up by `semitones`.
     /// Muted strings stay muted. When `use_barre` is true, open strings become barred at `semitones`.
+    #[cfg(test)]
     fn transpose(&self, semitones: i8, barre_from_string: Option<usize>) -> Option<Self> {
         if semitones <= 0 {
             return Some(self.clone());
@@ -259,6 +270,7 @@ impl ChordQuality {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(test)]
 struct ParsedChord {
     root: u8,
     quality: ChordQuality,
@@ -358,6 +370,7 @@ fn parse_quality(suffix: &str) -> Option<ChordQuality> {
     }
 }
 
+#[cfg(test)]
 fn parse_chord_symbol(name: &str) -> Option<ParsedChord> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
@@ -401,6 +414,7 @@ pub fn chord_display_name(raw_name: &str) -> String {
     trimmed.to_string()
 }
 
+#[cfg(test)]
 fn voicing(frets: [i8; 6], fingers: [u8; 6]) -> ChordVoicing {
     let mut f_opt = [None; 6];
     for i in 0..6 {
@@ -411,6 +425,7 @@ fn voicing(frets: [i8; 6], fingers: [u8; 6]) -> ChordVoicing {
     ChordVoicing::new(frets, f_opt, None)
 }
 
+#[cfg(test)]
 fn barre_voicing(
     frets: [i8; 6],
     fingers: [u8; 6],
@@ -430,6 +445,7 @@ fn barre_voicing(
 }
 
 /// Movable shape anchored on its base root pitch.
+#[cfg(test)]
 struct MovableTemplate {
     base_root_pitch: u8, // pitch class at open/shape position (semitones=0)
     frets: [i8; 6],
@@ -439,6 +455,7 @@ struct MovableTemplate {
     allow_open: bool,
 }
 
+#[cfg(test)]
 fn movable_templates(quality: ChordQuality) -> Vec<MovableTemplate> {
     let mut t = Vec::new();
     match quality {
@@ -844,6 +861,7 @@ fn movable_templates(quality: ChordQuality) -> Vec<MovableTemplate> {
 }
 
 /// Curated open and classic voicings for common chords (default position matches `Chord_Sample.png`).
+#[cfg(test)]
 fn curated_voicings(parsed: ParsedChord) -> Vec<ChordVoicing> {
     let mut out = Vec::new();
     match (parsed.root, parsed.quality, parsed.bass) {
@@ -1132,6 +1150,7 @@ fn curated_voicings(parsed: ParsedChord) -> Vec<ChordVoicing> {
 }
 
 /// Attempts to adapt a base chord voicing to place `target_bass` on the lowest sounded string.
+#[cfg(test)]
 fn adapt_voicing_for_bass(base: &ChordVoicing, target_bass: u8) -> Option<ChordVoicing> {
     // 1. Check if muting lower strings reveals the target bass note with at least 3 strings left
     for start in 0..=3 {
@@ -1196,72 +1215,368 @@ fn adapt_voicing_for_bass(base: &ChordVoicing, target_bass: u8) -> Option<ChordV
     None
 }
 
-/// Returns all known playable voicings for `chord_name`, deduplicated and sorted
-/// with the default voicing closest to the 1st fret at index `0`.
+/// Returns the voicings listed for `chord_name` in `chords.complete.json`.
 pub fn get_chord_voicings(chord_name: &str) -> Vec<ChordVoicing> {
-    let Some(parsed) = parse_chord_symbol(chord_name) else {
-        return Vec::new();
-    };
-
-    let mut voicings = Vec::new();
-    let mut seen_frets = HashSet::new();
-    let mut push_unique = |v: ChordVoicing| {
-        if seen_frets.insert(v.frets) {
-            voicings.push(v);
-        }
-    };
-
-    // 1. Curated voicings for exact symbol (preserving exact sample voicing first!)
-    for v in curated_voicings(parsed) {
-        push_unique(v);
+    let name = normalize_chord_name(chord_name);
+    if let Some(voicings) = user_chord_data()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&name)
+    {
+        return voicings.clone();
+    }
+    let data = complete_chord_data();
+    if let Some(voicings) = data.get(&name) {
+        return voicings.clone();
     }
 
-    // 2. Generated movable shapes
-    if parsed.bass.is_none() {
-        for tmpl in movable_templates(parsed.quality) {
-            let mut shift = (parsed.root as i8 - tmpl.base_root_pitch as i8).rem_euclid(12);
-            if shift == 0 && !tmpl.allow_open {
-                shift = 12;
-            }
-            let base = voicing(tmpl.frets, tmpl.fingers);
-            if let Some(v) = base.transpose(shift, tmpl.barre_from) {
-                push_unique(v);
-            }
-            // Also offer one octave higher if still low on the neck (<= 10)
-            if shift + 12 <= 12 {
-                if let Some(v) = base.transpose(shift + 12, tmpl.barre_from) {
-                    push_unique(v);
-                }
-            }
-        }
-    } else if let Some(target_bass) = parsed.bass {
-        // Generate slash chord variants from base chord voicings
-        let base_chord = ParsedChord {
-            root: parsed.root,
-            quality: parsed.quality,
-            bass: None,
+    // Normalize common aliases such as FM7 -> Fmaj7 and Unicode accidentals.
+    if let Some((root, consumed)) = parse_note(&name) {
+        let root_text = normalize_note_spelling(&name[..consumed]);
+        let rest = &name[consumed..];
+        let (quality_text, bass_text) = if rest.ends_with("6/9") {
+            (rest, None)
+        } else if let Some((quality, bass)) = rest.split_once('/') {
+            (quality, Some(bass))
+        } else {
+            (rest, None)
         };
-        let mut base_voicings = curated_voicings(base_chord);
-        for tmpl in movable_templates(parsed.quality) {
-            let mut shift = (parsed.root as i8 - tmpl.base_root_pitch as i8).rem_euclid(12);
-            if shift == 0 && !tmpl.allow_open {
-                shift = 12;
+        if let Some(quality) = parse_quality(quality_text) {
+            let suffix = match quality {
+                ChordQuality::Major => "",
+                ChordQuality::Minor => "m",
+                ChordQuality::Dom7 => "7",
+                ChordQuality::Maj7 => "maj7",
+                ChordQuality::Min7 => "m7",
+                ChordQuality::Dim => "dim",
+                ChordQuality::Dim7 => "dim7",
+                ChordQuality::Aug => "aug",
+                ChordQuality::Sus2 => "sus2",
+                ChordQuality::Sus4 => "sus4",
+                ChordQuality::Dom7Sus4 => "7sus4",
+                ChordQuality::Maj6 => "6",
+                ChordQuality::Min6 => "m6",
+                ChordQuality::Dom9 => "9",
+                ChordQuality::Maj9 => "maj9",
+                ChordQuality::Min9 => "m9",
+                ChordQuality::Add9 => "add9",
+                ChordQuality::Power5 => "5",
+                ChordQuality::HalfDim7 => "m7b5",
+                ChordQuality::SixNine => "6/9",
+                ChordQuality::Dom11 => "11",
+                ChordQuality::Dom13 => "13",
+                ChordQuality::Min11 => "m11",
+                ChordQuality::MinMaj7 => "mMaj7",
+            };
+            let root_name = pitch_spelling(root, &root_text);
+            let key = if let Some(bass) = bass_text {
+                match parse_note(bass) {
+                    Some((pitch, len)) if len == bass.len() => {
+                        format!("{}/{}{}", root_name, suffix, pitch_spelling(pitch, bass))
+                    }
+                    _ => return Vec::new(),
+                }
+            } else {
+                format!("{}{}", root_name, suffix)
+            };
+            if let Some(voicings) = user_chord_data()
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+            {
+                return voicings.clone();
             }
-            if let Some(v) = voicing(tmpl.frets, tmpl.fingers).transpose(shift, tmpl.barre_from) {
-                base_voicings.push(v);
-            }
-        }
-        for bv in &base_voicings {
-            if let Some(adapted) = adapt_voicing_for_bass(bv, target_bass) {
-                push_unique(adapted);
+            if let Some(voicings) = data.get(&key) {
+                return voicings.clone();
             }
         }
     }
+    Vec::new()
+}
 
-    // Keep D Major exact sample voicing first; otherwise sort strictly closest-to-1st-fret.
-    // Note: position_sort_key already puts open D (xx0232) first among D voicings!
-    voicings.sort_by_key(|v| v.position_sort_key());
-    voicings
+/// Converts card-style names such as `D Major` to their song chord token (`D`).
+pub fn normalize_chord_name(name: &str) -> String {
+    let trimmed = name.trim();
+    if let Some(root) = trimmed.strip_suffix(" Major") {
+        return root.trim().to_string();
+    }
+    if let Some(root) = trimmed.strip_suffix(" Minor") {
+        return format!("{}m", root.trim());
+    }
+    trimmed.to_string()
+}
+
+/// Parses six frets and six finger values. Compact notation (e.g. `xx0232`) and
+/// separated values (e.g. `x x 12 10 9 8`) are both accepted.
+pub fn parse_chord_voicing(frets_text: &str, fingers_text: &str) -> Result<ChordVoicing, String> {
+    fn split_values(text: &str) -> Result<Vec<String>, String> {
+        let compact: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.len() == 6 && compact.iter().all(|c| c.is_ascii_digit() || *c == 'x' || *c == 'X') {
+            return Ok(compact.into_iter().map(|c| c.to_string()).collect());
+        }
+        let values: Vec<String> = text
+            .split(|c: char| c.is_whitespace() || c == ',' || c == '|')
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .collect();
+        if values.len() == 6 {
+            Ok(values)
+        } else {
+            Err("Enter exactly six string values, from low E to high E.".to_string())
+        }
+    }
+
+    let fret_values = split_values(frets_text)?;
+    let finger_values = split_values(fingers_text)?;
+    let mut frets = [-1i8; 6];
+    let mut fingers = [None; 6];
+    for i in 0..6 {
+        let fret_value = fret_values[i].trim();
+        let finger_value = finger_values[i].trim();
+        frets[i] = if fret_value.eq_ignore_ascii_case("x") {
+            -1
+        } else {
+            let fret = fret_value
+                .parse::<i8>()
+                .map_err(|_| "Frets must be x or a fret number from 0 to 24.")?;
+            if !(0..=24).contains(&fret) {
+                return Err("Frets must be x or a fret number from 0 to 24.".to_string());
+            }
+            fret
+        };
+        let finger = if finger_value.eq_ignore_ascii_case("x") {
+            0
+        } else {
+            finger_value
+                .parse::<u8>()
+                .map_err(|_| "Fingers must be x, 0, or a finger number from 1 to 4.")?
+        };
+        if finger > 4 {
+            return Err("Fingers must be x, 0, or a finger number from 1 to 4.".to_string());
+        }
+        if frets[i] > 0 && finger == 0 {
+            return Err("Every fretted string needs a finger number from 1 to 4.".to_string());
+        }
+        if frets[i] <= 0 && finger != 0 {
+            return Err("Open or muted strings must use x or 0 for the finger.".to_string());
+        }
+        if finger > 0 {
+            fingers[i] = Some(finger);
+        }
+    }
+    Ok(ChordVoicing::new(frets, fingers, None))
+}
+
+pub fn user_chord_names() -> Vec<String> {
+    let mut names: Vec<String> = user_chord_data()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+        .cloned()
+        .collect();
+    names.sort();
+    names
+}
+
+/// Adds a voicing to a chord, or replaces its saved voicings when requested.
+pub fn save_user_chord(
+    name: &str,
+    voicing: ChordVoicing,
+    replace_all: bool,
+) -> Result<String, String> {
+    let name = normalize_chord_name(name);
+    if name.is_empty() {
+        return Err("Enter a chord name.".to_string());
+    }
+    if name.chars().any(|c| c.is_control() || c == '\\' || c == '"') {
+        return Err("Chord names cannot contain quotes, backslashes, or line breaks.".to_string());
+    }
+    let existing_voicings = get_chord_voicings(&name);
+
+    let mut user_data = user_chord_data()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut updated_data = user_data.clone();
+    let mut voicings = if replace_all {
+        Vec::new()
+    } else {
+        existing_voicings
+    };
+    voicings.push(voicing);
+    updated_data.insert(name.clone(), voicings);
+    let serialized = serialize_chord_data(&updated_data);
+    let path = user_chord_data_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Could not create chord data folder: {}", e))?;
+    }
+    fs::write(path, serialized).map_err(|e| format!("Could not save user chords: {}", e))?;
+    *user_data = updated_data;
+    Ok(name)
+}
+
+fn user_chord_data() -> &'static RwLock<HashMap<String, Vec<ChordVoicing>>> {
+    static DATA: OnceLock<RwLock<HashMap<String, Vec<ChordVoicing>>>> = OnceLock::new();
+    DATA.get_or_init(|| {
+        let path = user_chord_data_path();
+        let data = fs::read_to_string(path)
+            .ok()
+            .and_then(|content| parse_complete_chord_data(&content))
+            .unwrap_or_default();
+        RwLock::new(data)
+    })
+}
+
+fn user_chord_data_path() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("music_scroller").join("user_chords.json");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home)
+            .join(".config")
+            .join("music_scroller")
+            .join("user_chords.json");
+    }
+    PathBuf::from(".music_scroller_user_chords.json")
+}
+
+fn serialize_chord_data(data: &HashMap<String, Vec<ChordVoicing>>) -> String {
+    let mut names: Vec<&String> = data.keys().collect();
+    names.sort();
+    let mut out = String::from("{");
+    for (idx, name) in names.iter().enumerate() {
+        if idx > 0 { out.push(','); }
+        out.push('"');
+        out.push_str(&name.replace('\\', "\\\\").replace('"', "\\\""));
+        out.push_str("\":[");
+        for (v_idx, voicing) in data[*name].iter().enumerate() {
+            if v_idx > 0 { out.push(','); }
+            out.push_str("{\"positions\":[");
+            for i in 0..6 {
+                if i > 0 { out.push(','); }
+                let fret = if voicing.frets[i] < 0 { "x".to_string() } else { voicing.frets[i].to_string() };
+                out.push('"'); out.push_str(&fret); out.push('"');
+            }
+            out.push_str("],\"fingerings\":[[");
+            for i in 0..6 {
+                if i > 0 { out.push(','); }
+                out.push('"');
+                out.push_str(&voicing.fingers[i].unwrap_or(0).to_string());
+                out.push('"');
+            }
+            out.push_str("]]}");
+        }
+        out.push(']');
+    }
+    out.push('}');
+    out
+}
+
+fn normalize_note_spelling(note: &str) -> String {
+    note.replace('♯', "#").replace('♭', "b")
+}
+
+fn pitch_spelling(pitch: u8, original: &str) -> String {
+    let normalized = normalize_note_spelling(original);
+    if parse_note(&normalized).is_some_and(|(p, n)| p == pitch && n == normalized.len()) {
+        return normalized;
+    }
+    ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+        [pitch as usize]
+        .to_string()
+}
+
+fn complete_chord_data() -> &'static HashMap<String, Vec<ChordVoicing>> {
+    static DATA: OnceLock<HashMap<String, Vec<ChordVoicing>>> = OnceLock::new();
+    DATA.get_or_init(|| {
+        parse_complete_chord_data(COMPLETE_CHORD_DATA)
+            .expect("chords.complete.json must contain valid six-string voicings")
+    })
+}
+
+fn parse_complete_chord_data(source: &str) -> Option<HashMap<String, Vec<ChordVoicing>>> {
+    let mut json = JsonCursor { bytes: source.as_bytes(), pos: 0 };
+    json.expect(b'{')?;
+    let mut chords = HashMap::new();
+    loop {
+        json.skip_ws();
+        if json.consume(b'}') { break; }
+        if !chords.is_empty() { json.expect(b',')?; }
+        let name = json.string()?;
+        json.expect(b':')?;
+        json.expect(b'[')?;
+        let mut voicings = Vec::new();
+        loop {
+            json.skip_ws();
+            if json.consume(b']') { break; }
+            if !voicings.is_empty() { json.expect(b',')?; }
+            json.expect(b'{')?;
+            if json.string()?.as_str() != "positions" { return None; }
+            json.expect(b':')?;
+            let positions = json.string_array()?;
+            json.expect(b',')?;
+            if json.string()?.as_str() != "fingerings" { return None; }
+            json.expect(b':')?;
+            json.expect(b'[')?;
+            let fingers = json.string_array()?;
+            json.expect(b']')?;
+            json.expect(b'}')?;
+            if positions.len() != 6 || fingers.len() != 6 { return None; }
+            let mut frets = [-1i8; 6];
+            let mut finger_numbers = [None; 6];
+            for i in 0..6 {
+                frets[i] = if positions[i].eq_ignore_ascii_case("x") {
+                    -1
+                } else {
+                    positions[i].parse::<i8>().ok()?
+                };
+                let finger = fingers[i].parse::<u8>().ok()?;
+                if finger > 0 { finger_numbers[i] = Some(finger); }
+            }
+            voicings.push(ChordVoicing::new(frets, finger_numbers, None));
+        }
+        chords.insert(name, voicings);
+    }
+    json.skip_ws();
+    (json.pos == json.bytes.len()).then_some(chords)
+}
+
+struct JsonCursor<'a> { bytes: &'a [u8], pos: usize }
+
+impl JsonCursor<'_> {
+    fn skip_ws(&mut self) {
+        while self.bytes.get(self.pos).is_some_and(u8::is_ascii_whitespace) { self.pos += 1; }
+    }
+    fn consume(&mut self, byte: u8) -> bool {
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&byte) { self.pos += 1; true } else { false }
+    }
+    fn expect(&mut self, byte: u8) -> Option<()> { self.consume(byte).then_some(()) }
+    fn string(&mut self) -> Option<String> {
+        self.skip_ws();
+        if self.bytes.get(self.pos) != Some(&b'"') { return None; }
+        self.pos += 1;
+        let start = self.pos;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b == b'"' {
+                let value = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?.to_string();
+                self.pos += 1;
+                return Some(value);
+            }
+            if b == b'\\' { return None; }
+            self.pos += 1;
+        }
+        None
+    }
+    fn string_array(&mut self) -> Option<Vec<String>> {
+        self.expect(b'[')?;
+        let mut values = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.consume(b']') { return Some(values); }
+            if !values.is_empty() { self.expect(b',')?; }
+            values.push(self.string()?);
+        }
+    }
 }
 
 /// Returns the sidecar path storing selected chord variants for a song (e.g. `song.txt.chords`).
@@ -1665,7 +1980,7 @@ pub fn resolve_chord_variant(
     (idx, voicing)
 }
 
-/// Ensures `<app_dir>/chords/<chord>_V_<n>.jpg` exists on disk, generating it only if missing.
+/// Writes the selected voicing to `<app_dir>/chords/<chord>_V_<n>.jpg`.
 pub fn ensure_chord_variant_jpeg(
     app_dir: &Path,
     chord_name: &str,
@@ -1673,10 +1988,6 @@ pub fn ensure_chord_variant_jpeg(
     voicing: Option<&ChordVoicing>,
 ) -> Result<PathBuf, String> {
     let path = chord_cache_path(app_dir, chord_name, variant_index_0based);
-    if path.exists() {
-        return Ok(path);
-    }
-
     let img_w = EXPORT_CARD_WIDTH;
     let img_h = EXPORT_CARD_HEIGHT;
     let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, img_w, img_h)

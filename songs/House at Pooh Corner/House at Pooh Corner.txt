@@ -5,7 +5,7 @@ CC: House at Pooh Corner.jpg
 
 Tuning: E A D G B E
 Capo: 2
-
+#: 0:01
 [Intro]
     D               Em7             F#m7            G 
 e|--------2-------|--------0-------|--------2-------|--------3-------|

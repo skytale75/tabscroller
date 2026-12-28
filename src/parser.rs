@@ -109,7 +109,7 @@ pub fn parse_song_content(content: &str) -> ParsedSong {
     let track_re = Regex::new(r"(?m)^TRACK:[ \t]*([^\r\n]+)").unwrap();
     let cc_re = Regex::new(r"(?m)^CC(?::[ \t]*|[ \t]+)([^\r\n]+)").unwrap();
     let time_re = Regex::new(r"(?m)^TIME:[ \t]*(\d+(?::\d{1,2})?)[ \t]*\r?$").unwrap();
-    let marker_re = Regex::new(r"#:\s*(.*)").unwrap();
+    let marker_re = Regex::new(r"(?m)^[ \t]*#:[ \t]*(\d+(?::\d{1,2})?|[fF])[ \t]*\r?$").unwrap();
 
     let bpm = bpm_re
         .captures(content)

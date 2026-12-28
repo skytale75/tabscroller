@@ -1,7 +1,8 @@
 use crate::chords::{
     chord_export_path, draw_chord_card, ensure_chord_variant_jpeg, export_chords_jpeg,
-    get_chord_voicings, load_chord_variants, save_chord_variants, ChordVoicing, GRID_COLUMNS,
-    PREVIEW_CARD_HEIGHT, PREVIEW_CARD_WIDTH,
+    get_chord_voicings, load_chord_variants, parse_chord_voicing, save_chord_variants,
+    save_user_chord, user_chord_names, ChordVoicing, GRID_COLUMNS, PREVIEW_CARD_HEIGHT,
+    PREVIEW_CARD_WIDTH,
 };
 use crate::parser::extract_unique_chords;
 
@@ -9,7 +10,7 @@ use gtk4::gio;
 use gtk4::pango::EllipsizeMode;
 use gtk4::prelude::*;
 use gtk4::{
-    AlertDialog, Align, ApplicationWindow, Box as GtkBox, Button, DrawingArea, Grid, Label,
+    AlertDialog, Align, ApplicationWindow, Box as GtkBox, Button, DrawingArea, Entry, Grid, Label,
     Orientation, ScrolledWindow, Separator, Window,
 };
 use std::cell::{Cell, RefCell};
@@ -148,6 +149,12 @@ impl ChordsWindow {
             .build();
         bottom_bar.append(&refresh_button);
 
+        let add_chord_button = Button::builder()
+            .label("Add Chord")
+            .tooltip_text("Add a user chord and fingering")
+            .build();
+        bottom_bar.append(&add_chord_button);
+
         let export_button = Button::builder()
             .label("Export")
             .tooltip_text("Export chord diagrams as JPEG next to the song file")
@@ -185,6 +192,12 @@ impl ChordsWindow {
         refresh_button.connect_clicked(move |_| {
             let (text, path) = snap_ref();
             cw_ref.refresh(&text, path);
+        });
+
+        let cw_add = Rc::clone(&cw);
+        let snap_add = Rc::clone(&get_song_snapshot);
+        add_chord_button.connect_clicked(move |_| {
+            cw_add.show_add_chord_dialog(Rc::clone(&snap_add));
         });
 
         // Export button
@@ -228,7 +241,12 @@ impl ChordsWindow {
             None => HashMap::new(),
         };
 
-        let chord_names = extract_unique_chords(song_text);
+        let mut chord_names = extract_unique_chords(song_text);
+        for name in user_chord_names() {
+            if !chord_names.iter().any(|existing| existing == &name) {
+                chord_names.push(name);
+            }
+        }
         let mut entries = Vec::with_capacity(chord_names.len());
         for name in chord_names {
             let voicings = get_chord_voicings(&name);
@@ -380,6 +398,161 @@ impl ChordsWindow {
                 self.status_label.set_text(&format!("Export failed: {}", err));
             }
         }
+    }
+
+    fn show_add_chord_dialog(
+        self: &Rc<Self>,
+        get_song_snapshot: Rc<dyn Fn() -> (String, Option<PathBuf>)>,
+    ) {
+        let dialog = Window::builder()
+            .title("Add Chord")
+            .transient_for(&self.window)
+            .modal(true)
+            .default_width(420)
+            .resizable(false)
+            .build();
+        let form = GtkBox::new(Orientation::Vertical, 8);
+        form.set_margin_start(18);
+        form.set_margin_end(18);
+        form.set_margin_top(16);
+        form.set_margin_bottom(16);
+
+        let name_label = Label::new(Some("Chord Name"));
+        name_label.set_halign(Align::Start);
+        let name_entry = Entry::builder()
+            .placeholder_text("D Major or C3/E")
+            .hexpand(true)
+            .build();
+        form.append(&name_label);
+        form.append(&name_entry);
+
+        let frets_label = Label::new(Some("Frets (low E to high E)"));
+        frets_label.set_halign(Align::Start);
+        let frets_entry = Entry::builder()
+            .placeholder_text("xx0232")
+            .hexpand(true)
+            .build();
+        form.append(&frets_label);
+        form.append(&frets_entry);
+
+        let fingers_label = Label::new(Some("Fingers (low E to high E)"));
+        fingers_label.set_halign(Align::Start);
+        let fingers_entry = Entry::builder()
+            .placeholder_text("xx0132")
+            .hexpand(true)
+            .build();
+        form.append(&fingers_label);
+        form.append(&fingers_entry);
+
+        let help = Label::new(Some("Use x for muted strings and 0 for open strings. Separate values with spaces for frets above 9."));
+        help.set_wrap(true);
+        help.set_halign(Align::Start);
+        form.append(&help);
+
+        let error_label = Label::new(Some(""));
+        error_label.set_halign(Align::Start);
+        error_label.add_css_class("error");
+        error_label.set_visible(false);
+        form.append(&error_label);
+
+        let buttons = GtkBox::new(Orientation::Horizontal, 8);
+        buttons.set_halign(Align::End);
+        let cancel_button = Button::with_label("Cancel");
+        let enter_button = Button::with_label("Enter");
+        enter_button.add_css_class("suggested-action");
+        buttons.append(&cancel_button);
+        buttons.append(&enter_button);
+        form.append(&buttons);
+        dialog.set_child(Some(&form));
+
+        let dialog_close = dialog.clone();
+        cancel_button.connect_clicked(move |_| dialog_close.close());
+
+        let name_for_submit = name_entry.clone();
+        let frets_for_submit = frets_entry.clone();
+        let fingers_for_submit = fingers_entry.clone();
+        let error_for_submit = error_label.clone();
+        let dialog_for_submit = dialog.clone();
+        let window_for_submit = self.clone();
+        let snapshot_for_submit = Rc::clone(&get_song_snapshot);
+        enter_button.connect_clicked(move |_| {
+            let name = name_for_submit.text().to_string();
+            let voicing = match parse_chord_voicing(
+                &frets_for_submit.text(),
+                &fingers_for_submit.text(),
+            ) {
+                Ok(voicing) => voicing,
+                Err(error) => {
+                    error_for_submit.set_text(&error);
+                    error_for_submit.set_visible(true);
+                    return;
+                }
+            };
+            let name = crate::chords::normalize_chord_name(&name);
+            if name.is_empty() {
+                error_for_submit.set_text("Enter a chord name.");
+                error_for_submit.set_visible(true);
+                return;
+            }
+            error_for_submit.set_visible(false);
+
+            if !get_chord_voicings(&name).is_empty() {
+                let confirm = AlertDialog::builder()
+                    .modal(true)
+                    .message(format!("{} already exists", name))
+                    .detail("Add this as another voicing, replace the saved voicings, or cancel?")
+                    .buttons(["Cancel", "Add Variant", "Replace"])
+                    .cancel_button(0)
+                    .default_button(1)
+                    .build();
+                let window_after_confirm = Rc::clone(&window_for_submit);
+                let snapshot_after_confirm = Rc::clone(&snapshot_for_submit);
+                let dialog_after_confirm = dialog_for_submit.clone();
+                let error_after_confirm = error_for_submit.clone();
+                let name_after_confirm = name.clone();
+                let voicing_after_confirm = voicing.clone();
+                confirm.choose(
+                    Some(&dialog_for_submit),
+                    gio::Cancellable::NONE,
+                    move |result| {
+                        let replace_all = match result {
+                            Ok(1) => false,
+                            Ok(2) => true,
+                            _ => return,
+                        };
+                        match save_user_chord(
+                            &name_after_confirm,
+                            voicing_after_confirm.clone(),
+                            replace_all,
+                        ) {
+                            Ok(_) => {
+                                dialog_after_confirm.close();
+                                let (text, path) = snapshot_after_confirm();
+                                window_after_confirm.refresh(&text, path);
+                            }
+                            Err(error) => {
+                                error_after_confirm.set_text(&error);
+                                error_after_confirm.set_visible(true);
+                            }
+                        }
+                    },
+                );
+            } else {
+                match save_user_chord(&name, voicing, false) {
+                    Ok(_) => {
+                        dialog_for_submit.close();
+                        let (text, path) = snapshot_for_submit();
+                        window_for_submit.refresh(&text, path);
+                    }
+                    Err(error) => {
+                        error_for_submit.set_text(&error);
+                        error_for_submit.set_visible(true);
+                    }
+                }
+            }
+        });
+
+        dialog.present();
     }
 
     fn on_export_clicked(&self) {

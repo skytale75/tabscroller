@@ -4,7 +4,7 @@ BPM: 89
 TRACK: Drive.mp3
 TUNING: e a d g b E
 CAPO: No
-
+#: 0:01
 Em7  Em9      Cmaj7         Am7   Em7   Em9           Cmaj7      Am7
 Sometimes, I feel the fear of uncertainty stinging clear
 Em7  Em9      Cmaj7        Am7                 Em7      Em9                  
@@ -79,7 +79,7 @@ Dududu...
  
 Cmaj7 A7
 X
-
+#: 3:52
 Tab
 
 e|-----0-0------------------------------------------------------|

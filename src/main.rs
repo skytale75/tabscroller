@@ -51,6 +51,8 @@ pub struct Widgets {
     pub text_buffer: TextBuffer,
     pub font_tag: TextTag,
     pub chord_tag: TextTag,
+    pub active_section_tag: TextTag,
+    pub active_section_range: Rc<Cell<Option<(i32, i32)>>>,
     pub bracket_tag: TextTag,
     pub brace_tag: TextTag,
     pub bold_tag: TextTag,
@@ -508,6 +510,16 @@ fn build_ui(app: &Application) {
         .build();
     tag_table.add(&underline_tag);
 
+    let active_section_tag = TextTag::builder()
+        .name("active_section")
+        .background("#000000")
+        .background_set(true)
+        .background_full_height(true)
+        .paragraph_background("#000000")
+        .paragraph_background_set(true)
+        .build();
+    tag_table.add(&active_section_tag);
+
     let text_view = TextView::builder()
         .buffer(&buffer)
         .wrap_mode(WrapMode::Word)
@@ -597,6 +609,8 @@ fn build_ui(app: &Application) {
         text_buffer: buffer.clone(),
         font_tag,
         chord_tag,
+        active_section_tag,
+        active_section_range: Rc::new(Cell::new(None)),
         bracket_tag,
         brace_tag,
         bold_tag,
@@ -824,6 +838,7 @@ fn build_ui(app: &Application) {
 
     // Font size dropdown
     let wid_font = widgets.clone();
+    let state_font = Rc::clone(&state);
     font_size_dropdown.connect_selected_notify(move |dd| {
         let size = match dd.selected() {
             0 => 11.0, // small
@@ -834,6 +849,11 @@ fn build_ui(app: &Application) {
         };
         wid_font.font_tag.set_property("size-points", size);
         apply_syntax_highlighting(&wid_font);
+        let (current_time, events) = {
+            let state = state_font.borrow();
+            (state.current_time_seconds, state.scroll_events.clone())
+        };
+        refresh_active_section(current_time, &events, &wid_font);
     });
 
     // New file
@@ -967,6 +987,7 @@ fn build_ui(app: &Application) {
     let is_highlighting = Rc::new(Cell::new(false));
     let is_high = is_highlighting.clone();
     let wid_hl = widgets.clone();
+    let state_hl = Rc::clone(&state);
     let pending_ins_after = pending_insert.clone();
     buffer.connect_changed(move |buf| {
         if is_high.get() {
@@ -984,6 +1005,20 @@ fn build_ui(app: &Application) {
                 apply_active_format_to_range(&wid_hl, &start_iter, &end_iter);
             }
             wid_hl.suppress_cursor_sync.set(false);
+        }
+        if !wid_hl.is_loading_file.get() {
+            let text = buf.text(&buf.start_iter(), &buf.end_iter(), false);
+            let parsed = parse_song_content(&text);
+            let (current_time, events) = {
+                let mut state = state_hl.borrow_mut();
+                state.scroll_events = parsed.scroll_events;
+                (state.current_time_seconds, state.scroll_events.clone())
+            };
+            let start = buf.start_iter();
+            let end = buf.end_iter();
+            buf.remove_tag(&wid_hl.active_section_tag, &start, &end);
+            wid_hl.active_section_range.set(None);
+            update_active_section(current_time, &events, &wid_hl);
         }
         is_high.set(false);
     });
@@ -1621,6 +1656,7 @@ fn update_timer(
             widgets.text_view.scroll_to_iter(&mut iter, 0.0, true, 0.0, 0.0);
         }
     }
+    update_active_section(curr, &state.scroll_events, widgets);
 
     if curr >= total {
         println!("Total time reached. Stopping all.");
@@ -1650,6 +1686,7 @@ fn seek_to_time(
     is_updating_slider.set(false);
 
     scroll_to_time(clamped_time, &state, widgets);
+    update_active_section(clamped_time, &state.scroll_events, widgets);
 
     state.audio.seek_mp3(Duration::from_secs(clamped_time as u64));
 
@@ -1677,6 +1714,84 @@ fn scroll_to_time(time_seconds: i32, state: &AppState, widgets: &Widgets) {
         let mut iter = buffer.start_iter();
         widgets.text_view.scroll_to_iter(&mut iter, 0.0, true, 0.0, 0.0);
     }
+}
+
+/// Highlights the text from the current timestamp marker up to the next marker.
+fn update_active_section(time_seconds: i32, events: &[ScrollEvent], widgets: &Widgets) {
+    let buffer = &widgets.text_buffer;
+    let active_index = events.iter().rposition(|event| event.time_seconds <= time_seconds);
+    let next_range = active_index.and_then(|index| {
+        let event = &events[index];
+        let next_line = events
+            .iter()
+            .filter(|next| next.line_index > event.line_index)
+            .min_by_key(|next| next.line_index)
+            .map(|next| next.line_index);
+        let start_line = event.line_index as i32;
+        let end_line = next_line
+            .map(|line| line as i32)
+            .unwrap_or_else(|| buffer.line_count());
+        (start_line < end_line).then_some((start_line, end_line))
+    });
+
+    let previous_range = widgets.active_section_range.get();
+    if previous_range == next_range {
+        return;
+    }
+    if let Some((start_line, end_line)) = previous_range {
+        apply_section_tag_to_lines(
+            buffer,
+            &widgets.active_section_tag,
+            start_line,
+            end_line,
+            false,
+        );
+    }
+    if let Some((start_line, end_line)) = next_range {
+        apply_section_tag_to_lines(
+            buffer,
+            &widgets.active_section_tag,
+            start_line,
+            end_line,
+            true,
+        );
+    }
+    widgets.active_section_range.set(next_range);
+    widgets.text_view.queue_draw();
+}
+
+fn apply_section_tag_to_lines(
+    buffer: &TextBuffer,
+    tag: &TextTag,
+    start_line: i32,
+    end_line: i32,
+    apply: bool,
+) {
+    for line in start_line..end_line {
+        let Some(start) = buffer.iter_at_line(line) else {
+            break;
+        };
+        let end = buffer
+            .iter_at_line(line + 1)
+            .unwrap_or_else(|| buffer.end_iter());
+        if start.offset() >= end.offset() {
+            continue;
+        }
+        if apply {
+            buffer.apply_tag(tag, &start, &end);
+        } else {
+            buffer.remove_tag(tag, &start, &end);
+        }
+    }
+}
+
+fn refresh_active_section(time_seconds: i32, events: &[ScrollEvent], widgets: &Widgets) {
+    let buffer = &widgets.text_buffer;
+    let start = buffer.start_iter();
+    let end = buffer.end_iter();
+    buffer.remove_tag(&widgets.active_section_tag, &start, &end);
+    widgets.active_section_range.set(None);
+    update_active_section(time_seconds, events, widgets);
 }
 
 fn pause_resume(
@@ -1749,6 +1864,7 @@ fn stop_all(
     state.is_running = false;
     state.is_paused = false;
     state.current_time_seconds = 0;
+    update_active_section(0, &state.scroll_events, widgets);
 
     state.audio.stop_mp3();
 
@@ -1826,6 +1942,7 @@ fn start_loop_timer(
             wid_t.time_slider.set_value(loop_start as f64);
             upd_t.set(false);
             scroll_to_time(loop_start, &state, &wid_t);
+            update_active_section(loop_start, &state.scroll_events, &wid_t);
             return glib::ControlFlow::Continue;
         }
 
@@ -1838,6 +1955,7 @@ fn start_loop_timer(
             upd_t.set(true);
             wid_t.time_slider.set_value(curr_sec as f64);
             upd_t.set(false);
+            update_active_section(curr_sec, &state.scroll_events, &wid_t);
             for event in &state.scroll_events {
                 if event.time_seconds == curr_sec {
                     let target_line = (event.line_index as i32).saturating_sub(6);
@@ -1942,6 +2060,7 @@ fn toggle_loop_play_pause(
         state.audio.seek_mp3(Duration::from_secs(loop_start as u64));
         state.audio.resume_mp3();
         scroll_to_time(loop_start, &state, widgets);
+        update_active_section(loop_start, &state.scroll_events, widgets);
     }
 
     widgets
@@ -2076,6 +2195,7 @@ fn load_file_content(
                 .text_buffer
                 .remove_tag(&widgets.underline_tag, &buf_start, &buf_end);
             widgets.text_buffer.set_text(&content);
+            widgets.active_section_range.set(None);
             widgets.is_loading_file.set(false);
             state_rc.borrow_mut().current_file_path = Some(path.to_path_buf());
             let file_name = path
@@ -2180,6 +2300,10 @@ fn load_file_content(
             {
                 let mut state = state_rc.borrow_mut();
                 state.scroll_events = parsed.scroll_events;
+            }
+            {
+                let state = state_rc.borrow();
+                update_active_section(state.current_time_seconds, &state.scroll_events, widgets);
             }
 
             // Load remembered chord variants for hover previews
