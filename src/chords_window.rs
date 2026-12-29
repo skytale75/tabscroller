@@ -1,17 +1,19 @@
 use crate::chords::{
     chord_export_path, draw_chord_card, ensure_chord_variant_jpeg, export_chords_jpeg,
-    get_chord_voicings, load_chord_variants, parse_chord_voicing, save_chord_variants,
-    save_user_chord, user_chord_names, ChordVoicing, GRID_COLUMNS, PREVIEW_CARD_HEIGHT,
-    PREVIEW_CARD_WIDTH,
+    format_voicing_inputs, get_chord_voicings, is_user_chord, load_chord_variants,
+    parse_chord_voicing, save_chord_variants, save_user_chord, update_user_chord_voicing,
+    user_chord_names, ChordVoicing, GRID_COLUMNS, PREVIEW_CARD_HEIGHT, PREVIEW_CARD_WIDTH,
 };
 use crate::parser::extract_unique_chords;
 
+use gtk4::gdk;
 use gtk4::gio;
 use gtk4::pango::EllipsizeMode;
 use gtk4::prelude::*;
 use gtk4::{
-    AlertDialog, Align, ApplicationWindow, Box as GtkBox, Button, DrawingArea, Entry, Grid, Label,
-    Orientation, ScrolledWindow, Separator, Window,
+    AlertDialog, Align, ApplicationWindow, Box as GtkBox, Button, DrawingArea, Entry,
+    GestureClick, Grid, Label, Orientation, Popover, PositionType, ScrolledWindow, Separator,
+    Window,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -70,6 +72,23 @@ impl ChordsState {
             }
         }
     }
+
+    fn remove_selection(&mut self, chord_name: &str) {
+        if self.saved_selections.borrow_mut().remove(chord_name).is_some() {
+            if let Some(ref song_path) = self.song_path {
+                let snapshot = self.saved_selections.borrow().clone();
+                if let Err(e) = save_chord_variants(song_path, &snapshot) {
+                    eprintln!("Error saving chord variants for {:?}: {}", song_path, e);
+                }
+            }
+        }
+    }
+}
+
+struct EditingChord {
+    original_name: String,
+    variant_index: usize,
+    voicing: ChordVoicing,
 }
 
 /// Manages the dedicated Chord Diagrams window and keeps it synced with the active song.
@@ -80,6 +99,7 @@ pub struct ChordsWindow {
     status_label: Label,
     export_button: Button,
     state: Rc<RefCell<ChordsState>>,
+    get_song_snapshot: Rc<dyn Fn() -> (String, Option<PathBuf>)>,
 }
 
 impl ChordsWindow {
@@ -184,20 +204,19 @@ impl ChordsWindow {
             status_label,
             export_button,
             state,
+            get_song_snapshot: Rc::clone(&get_song_snapshot),
         });
 
         // Refresh button
         let cw_ref = Rc::clone(&cw);
-        let snap_ref = Rc::clone(&get_song_snapshot);
         refresh_button.connect_clicked(move |_| {
-            let (text, path) = snap_ref();
+            let (text, path) = (cw_ref.get_song_snapshot)();
             cw_ref.refresh(&text, path);
         });
 
         let cw_add = Rc::clone(&cw);
-        let snap_add = Rc::clone(&get_song_snapshot);
         add_chord_button.connect_clicked(move |_| {
-            cw_add.show_add_chord_dialog(Rc::clone(&snap_add));
+            cw_add.show_chord_dialog(None);
         });
 
         // Export button
@@ -224,7 +243,7 @@ impl ChordsWindow {
     }
 
     /// Rebuilds the chord diagram grid from the supplied song text and file path.
-    pub fn refresh(&self, song_text: &str, song_path: Option<PathBuf>) {
+    pub fn refresh(self: &Rc<Self>, song_text: &str, song_path: Option<PathBuf>) {
         // Clear existing children in the grid
         while let Some(child) = self.grid.first_child() {
             self.grid.remove(&child);
@@ -290,6 +309,58 @@ impl ChordsWindow {
                 let current = draw_voicings.get(draw_idx.get());
                 draw_chord_card(cr, &draw_name, current, width as f64, height as f64);
             });
+
+            if is_user_chord(&chord_name) {
+                let menu_box = GtkBox::new(Orientation::Vertical, 0);
+                let edit_item = Button::builder()
+                    .label("Edit Chord")
+                    .has_frame(false)
+                    .halign(Align::Fill)
+                    .build();
+                menu_box.append(&edit_item);
+
+                let menu_popover = Popover::builder()
+                    .child(&menu_box)
+                    .has_arrow(false)
+                    .position(PositionType::Bottom)
+                    .build();
+                menu_popover.set_parent(&drawing_area);
+
+                let popover_for_click = menu_popover.clone();
+                let right_click = GestureClick::builder().button(3).build();
+                right_click.connect_pressed(move |_gesture, _n_press, x, y| {
+                    popover_for_click.set_pointing_to(Some(&gdk::Rectangle::new(
+                        x as i32,
+                        y as i32,
+                        1,
+                        1,
+                    )));
+                    popover_for_click.popup();
+                });
+                drawing_area.add_controller(right_click);
+
+                let popover_for_destroy = menu_popover.clone();
+                drawing_area.connect_destroy(move |_| {
+                    popover_for_destroy.unparent();
+                });
+
+                let cw_edit = Rc::clone(self);
+                let edit_name = chord_name.clone();
+                let edit_voicings = Rc::clone(&voicings_rc);
+                let edit_idx = Rc::clone(&selected_idx);
+                let popover_for_edit = menu_popover.clone();
+                edit_item.connect_clicked(move |_| {
+                    popover_for_edit.popdown();
+                    let variant_index = edit_idx.get();
+                    if let Some(voicing) = edit_voicings.get(variant_index).cloned() {
+                        cw_edit.show_chord_dialog(Some(EditingChord {
+                            original_name: edit_name.clone(),
+                            variant_index,
+                            voicing,
+                        }));
+                    }
+                });
+            }
             card_box.append(&drawing_area);
 
             // Variant selector bar beneath each chord frame: [ < ] [ Variant 1/N ] [ > ]
@@ -400,12 +471,10 @@ impl ChordsWindow {
         }
     }
 
-    fn show_add_chord_dialog(
-        self: &Rc<Self>,
-        get_song_snapshot: Rc<dyn Fn() -> (String, Option<PathBuf>)>,
-    ) {
+    fn show_chord_dialog(self: &Rc<Self>, editing: Option<EditingChord>) {
+        let is_editing = editing.is_some();
         let dialog = Window::builder()
-            .title("Add Chord")
+            .title(if is_editing { "Edit Chord" } else { "Add Chord" })
             .transient_for(&self.window)
             .modal(true)
             .default_width(420)
@@ -444,6 +513,13 @@ impl ChordsWindow {
         form.append(&fingers_label);
         form.append(&fingers_entry);
 
+        if let Some(ref edit) = editing {
+            let (frets_text, fingers_text) = format_voicing_inputs(&edit.voicing);
+            name_entry.set_text(&edit.original_name);
+            frets_entry.set_text(&frets_text);
+            fingers_entry.set_text(&fingers_text);
+        }
+
         let help = Label::new(Some("Use x for muted strings and 0 for open strings. Separate values with spaces for frets above 9."));
         help.set_wrap(true);
         help.set_halign(Align::Start);
@@ -458,10 +534,10 @@ impl ChordsWindow {
         let buttons = GtkBox::new(Orientation::Horizontal, 8);
         buttons.set_halign(Align::End);
         let cancel_button = Button::with_label("Cancel");
-        let enter_button = Button::with_label("Enter");
-        enter_button.add_css_class("suggested-action");
+        let submit_button = Button::with_label(if is_editing { "Save" } else { "Enter" });
+        submit_button.add_css_class("suggested-action");
         buttons.append(&cancel_button);
-        buttons.append(&enter_button);
+        buttons.append(&submit_button);
         form.append(&buttons);
         dialog.set_child(Some(&form));
 
@@ -473,9 +549,9 @@ impl ChordsWindow {
         let fingers_for_submit = fingers_entry.clone();
         let error_for_submit = error_label.clone();
         let dialog_for_submit = dialog.clone();
-        let window_for_submit = self.clone();
-        let snapshot_for_submit = Rc::clone(&get_song_snapshot);
-        enter_button.connect_clicked(move |_| {
+        let window_for_submit = Rc::clone(self);
+        let edit_target = editing.map(|e| (e.original_name, e.variant_index));
+        submit_button.connect_clicked(move |_| {
             let name = name_for_submit.text().to_string();
             let voicing = match parse_chord_voicing(
                 &frets_for_submit.text(),
@@ -496,6 +572,28 @@ impl ChordsWindow {
             }
             error_for_submit.set_visible(false);
 
+            if let Some((ref orig_name, variant_idx)) = edit_target {
+                match update_user_chord_voicing(orig_name, &name, variant_idx, voicing.clone()) {
+                    Ok((saved_name, removed_original)) => {
+                        {
+                            let mut state = window_for_submit.state.borrow_mut();
+                            if removed_original {
+                                state.remove_selection(orig_name);
+                            }
+                            state.persist_selection(&saved_name, &voicing);
+                        }
+                        dialog_for_submit.close();
+                        let (text, path) = (window_for_submit.get_song_snapshot)();
+                        window_for_submit.refresh(&text, path);
+                    }
+                    Err(error) => {
+                        error_for_submit.set_text(&error);
+                        error_for_submit.set_visible(true);
+                    }
+                }
+                return;
+            }
+
             if !get_chord_voicings(&name).is_empty() {
                 let confirm = AlertDialog::builder()
                     .modal(true)
@@ -506,7 +604,6 @@ impl ChordsWindow {
                     .default_button(1)
                     .build();
                 let window_after_confirm = Rc::clone(&window_for_submit);
-                let snapshot_after_confirm = Rc::clone(&snapshot_for_submit);
                 let dialog_after_confirm = dialog_for_submit.clone();
                 let error_after_confirm = error_for_submit.clone();
                 let name_after_confirm = name.clone();
@@ -527,7 +624,7 @@ impl ChordsWindow {
                         ) {
                             Ok(_) => {
                                 dialog_after_confirm.close();
-                                let (text, path) = snapshot_after_confirm();
+                                let (text, path) = (window_after_confirm.get_song_snapshot)();
                                 window_after_confirm.refresh(&text, path);
                             }
                             Err(error) => {
@@ -541,7 +638,7 @@ impl ChordsWindow {
                 match save_user_chord(&name, voicing, false) {
                     Ok(_) => {
                         dialog_for_submit.close();
-                        let (text, path) = snapshot_for_submit();
+                        let (text, path) = (window_for_submit.get_song_snapshot)();
                         window_for_submit.refresh(&text, path);
                     }
                     Err(error) => {

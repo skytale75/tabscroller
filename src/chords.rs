@@ -1378,19 +1378,136 @@ pub fn user_chord_names() -> Vec<String> {
     names
 }
 
-/// Adds a voicing to a chord, or replaces its saved voicings when requested.
-pub fn save_user_chord(
-    name: &str,
-    voicing: ChordVoicing,
-    replace_all: bool,
-) -> Result<String, String> {
-    let name = normalize_chord_name(name);
+/// Returns `true` if `chord_name` has been saved or customized in `user_chords.json`.
+pub fn is_user_chord(chord_name: &str) -> bool {
+    let name = normalize_chord_name(chord_name);
+    user_chord_data()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&name)
+}
+
+/// Formats a voicing back into `(frets_text, fingers_text)` strings accepted by `parse_chord_voicing`.
+pub fn format_voicing_inputs(voicing: &ChordVoicing) -> (String, String) {
+    let needs_spaces = voicing.frets.iter().any(|&f| f >= 10);
+    let sep = if needs_spaces { " " } else { "" };
+    let frets = voicing
+        .frets
+        .iter()
+        .map(|&f| if f < 0 { "x".to_string() } else { f.to_string() })
+        .collect::<Vec<_>>()
+        .join(sep);
+    let fingers = (0..6)
+        .map(|i| {
+            if voicing.frets[i] < 0 {
+                "x".to_string()
+            } else {
+                voicing.fingers[i].unwrap_or(0).to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(sep);
+    (frets, fingers)
+}
+
+fn validate_user_chord_name(raw_name: &str) -> Result<String, String> {
+    let name = normalize_chord_name(raw_name);
     if name.is_empty() {
         return Err("Enter a chord name.".to_string());
     }
     if name.chars().any(|c| c.is_control() || c == '\\' || c == '"') {
         return Err("Chord names cannot contain quotes, backslashes, or line breaks.".to_string());
     }
+    Ok(name)
+}
+
+fn write_user_chord_data(data: &HashMap<String, Vec<ChordVoicing>>) -> Result<(), String> {
+    let serialized = serialize_chord_data(data);
+    let path = user_chord_data_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not create chord data folder: {}", e))?;
+    }
+    fs::write(path, serialized).map_err(|e| format!("Could not save user chords: {}", e))
+}
+
+fn apply_user_chord_update(
+    updated_data: &mut HashMap<String, Vec<ChordVoicing>>,
+    base_voicings_for_new: Vec<ChordVoicing>,
+    original_name: &str,
+    new_name: &str,
+    variant_index: usize,
+    voicing: ChordVoicing,
+) -> Result<bool, String> {
+    let Some(original_voicings) = updated_data.get_mut(original_name) else {
+        return Err(format!("Custom chord '{}' was not found.", original_name));
+    };
+    if variant_index >= original_voicings.len() {
+        return Err(format!(
+            "Variant {} no longer exists for '{}'.",
+            variant_index + 1,
+            original_name
+        ));
+    }
+
+    if original_name == new_name {
+        original_voicings[variant_index] = voicing;
+        return Ok(false);
+    }
+
+    original_voicings.remove(variant_index);
+    let removed_original = original_voicings.is_empty();
+    if removed_original {
+        updated_data.remove(original_name);
+    }
+
+    let target_voicings = updated_data
+        .entry(new_name.to_string())
+        .or_insert(base_voicings_for_new);
+    target_voicings.push(voicing);
+    Ok(removed_original)
+}
+
+/// Replaces one voicing of a user-added chord (or moves it if renamed) and overwrites `user_chords.json`.
+/// Returns `(saved_name, original_chord_removed)`.
+pub fn update_user_chord_voicing(
+    original_name: &str,
+    new_name: &str,
+    variant_index: usize,
+    voicing: ChordVoicing,
+) -> Result<(String, bool), String> {
+    let original_name = normalize_chord_name(original_name);
+    let new_name = validate_user_chord_name(new_name)?;
+    let base_voicings_for_new = if original_name == new_name {
+        Vec::new()
+    } else {
+        get_chord_voicings(&new_name)
+    };
+
+    let mut user_data = user_chord_data()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut updated_data = user_data.clone();
+    let removed_original = apply_user_chord_update(
+        &mut updated_data,
+        base_voicings_for_new,
+        &original_name,
+        &new_name,
+        variant_index,
+        voicing,
+    )?;
+    write_user_chord_data(&updated_data)?;
+    *user_data = updated_data;
+    Ok((new_name, removed_original))
+}
+
+/// Adds a voicing to a chord, or replaces its saved voicings when requested.
+pub fn save_user_chord(
+    name: &str,
+    voicing: ChordVoicing,
+    replace_all: bool,
+) -> Result<String, String> {
+    let name = validate_user_chord_name(name)?;
     let existing_voicings = get_chord_voicings(&name);
 
     let mut user_data = user_chord_data()
@@ -1404,12 +1521,7 @@ pub fn save_user_chord(
     };
     voicings.push(voicing);
     updated_data.insert(name.clone(), voicings);
-    let serialized = serialize_chord_data(&updated_data);
-    let path = user_chord_data_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Could not create chord data folder: {}", e))?;
-    }
-    fs::write(path, serialized).map_err(|e| format!("Could not save user chords: {}", e))?;
+    write_user_chord_data(&updated_data)?;
     *user_data = updated_data;
     Ok(name)
 }
@@ -2326,6 +2438,59 @@ mod tests {
             chord_cache_path(Path::new("/home/mike/music_scroller"), "Em9", 1),
             PathBuf::from("/home/mike/music_scroller/chords/Em9_V_2.jpg")
         );
+    }
+
+    #[test]
+    fn test_format_voicing_inputs_roundtrip() {
+        let d_major = ChordVoicing::new(
+            [-1, -1, 0, 2, 3, 2],
+            [None, None, None, Some(1), Some(3), Some(2)],
+            None,
+        );
+        let (frets, fingers) = format_voicing_inputs(&d_major);
+        assert_eq!(frets, "xx0232");
+        assert_eq!(fingers, "xx0132");
+        assert_eq!(parse_chord_voicing(&frets, &fingers).unwrap(), d_major);
+
+        let high = ChordVoicing::new(
+            [-1, -1, 12, 10, 9, 8],
+            [None, None, Some(4), Some(3), Some(2), Some(1)],
+            None,
+        );
+        let (h_frets, h_fingers) = format_voicing_inputs(&high);
+        assert_eq!(h_frets, "x x 12 10 9 8");
+        assert_eq!(h_fingers, "x x 4 3 2 1");
+        assert_eq!(parse_chord_voicing(&h_frets, &h_fingers).unwrap(), high);
+    }
+
+    #[test]
+    fn test_apply_user_chord_update_in_place_and_rename() {
+        let v1 = ChordVoicing::new([-1, -1, 0, 2, 3, 2], [None, None, None, Some(1), Some(3), Some(2)], None);
+        let v2 = ChordVoicing::new([0, 3, 2, 0, 1, 0], [None, Some(3), Some(2), None, Some(1), None], None);
+        let v3 = ChordVoicing::new([0, 3, 2, 0, 0, 0], [None, Some(3), Some(2), None, None, None], None);
+
+        let mut data = HashMap::new();
+        data.insert("C3/E".to_string(), vec![v1.clone(), v2.clone()]);
+
+        // Edit second variant in place
+        let removed = apply_user_chord_update(&mut data, Vec::new(), "C3/E", "C3/E", 1, v3.clone()).unwrap();
+        assert!(!removed);
+        assert_eq!(data["C3/E"], vec![v1.clone(), v3.clone()]);
+
+        // Rename first variant out of C3/E into a new chord
+        let removed = apply_user_chord_update(&mut data, Vec::new(), "C3/E", "MyD", 0, v1.clone()).unwrap();
+        assert!(!removed);
+        assert_eq!(data["C3/E"], vec![v3.clone()]);
+        assert_eq!(data["MyD"], vec![v1.clone()]);
+
+        // Rename last remaining variant removes original key
+        let removed = apply_user_chord_update(&mut data, Vec::new(), "C3/E", "MyC", 0, v3.clone()).unwrap();
+        assert!(removed);
+        assert!(!data.contains_key("C3/E"));
+        assert_eq!(data["MyC"], vec![v3]);
+
+        // Invalid variant index returns an error
+        assert!(apply_user_chord_update(&mut data, Vec::new(), "MyD", "MyD", 5, v1).is_err());
     }
 
     #[test]
