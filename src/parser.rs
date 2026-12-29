@@ -14,6 +14,7 @@ pub struct ParsedSong {
     pub cc: Option<String>,
     pub total_time_seconds: Option<i32>,
     pub scroll_events: Vec<ScrollEvent>,
+    pub end_line_index: Option<usize>,
 }
 
 /// Converts a time string 'M:SS' or 'SS' to seconds.
@@ -110,6 +111,10 @@ pub fn parse_song_content(content: &str) -> ParsedSong {
     let cc_re = Regex::new(r"(?m)^CC(?::[ \t]*|[ \t]+)([^\r\n]+)").unwrap();
     let time_re = Regex::new(r"(?m)^TIME:[ \t]*(\d+(?::\d{1,2})?)[ \t]*\r?$").unwrap();
     let marker_re = Regex::new(r"(?m)^[ \t]*#:[ \t]*(\d+(?::\d{1,2})?|[fF])[ \t]*\r?$").unwrap();
+    let bracket_marker_re =
+        Regex::new(r"^[ \t]*\[(?:[^\r\n\]]*[ \t]+)?(\d+:\d{2})[ \t]*\]").unwrap();
+    let end_marker_re =
+        Regex::new(r"(?i)^[ \t]*\[[ \t]*end[ \t]*\][ \t]*\r?$").unwrap();
 
     let bpm = bpm_re
         .captures(content)
@@ -134,8 +139,24 @@ pub fn parse_song_content(content: &str) -> ParsedSong {
         .map(|m| parse_time_to_seconds(m.as_str().trim()));
 
     let mut scroll_events = Vec::new();
+    let mut end_line_index = None;
     for (line_idx, line) in content.lines().enumerate() {
-        if let Some(caps) = marker_re.captures(line) {
+        if end_marker_re.is_match(line) {
+            if end_line_index.is_none() {
+                end_line_index = Some(line_idx);
+            }
+            continue;
+        }
+        if let Some(caps) = bracket_marker_re.captures(line) {
+            if let Some(m) = caps.get(1) {
+                if let Some(time_sec) = parse_strict_time_to_seconds(m.as_str().trim()) {
+                    scroll_events.push(ScrollEvent {
+                        time_seconds: time_sec,
+                        line_index: line_idx,
+                    });
+                }
+            }
+        } else if let Some(caps) = marker_re.captures(line) {
             if let Some(m) = caps.get(1) {
                 let time_str = m.as_str().trim();
                 if time_str.eq_ignore_ascii_case("f") {
@@ -159,6 +180,7 @@ pub fn parse_song_content(content: &str) -> ParsedSong {
         cc,
         total_time_seconds,
         scroll_events,
+        end_line_index,
     }
 }
 
@@ -402,6 +424,67 @@ mod tests {
         assert!(parse_loop_bounds("0:10", "", Some(180)).is_err());
         assert!(parse_loop_bounds("bad", "0:30", Some(180)).is_err());
         assert!(parse_loop_bounds("0:10", "bad", Some(180)).is_err());
+    }
+
+    #[test]
+    fn test_end_marker_parsing() {
+        let content = "[Intro 0:00]\nD G\n[Outro 1:00]\nD\n[end]\nSome trailing notes\n[END]\n";
+        let parsed = parse_song_content(content);
+        assert_eq!(parsed.end_line_index, Some(4));
+
+        let with_ws = "[Intro 0:00]\nD\n  [ End ]  \nNotes\n";
+        assert_eq!(parse_song_content(with_ws).end_line_index, Some(2));
+
+        let without_end = "[Intro 0:00]\n[The End]\n[Ending]\n";
+        assert_eq!(parse_song_content(without_end).end_line_index, None);
+    }
+
+    #[test]
+    fn test_bracket_section_timestamps() {
+        let content = "\
+BPM: 102
+[Intro 0:00]
+D  Em7
+[Accents]
+[Verse 1 0:20]
+Some lyric
+[Chorus 0:49] 2x
+[Bridge ]
+[Bridge 2:10 ]
+[Chorus 2:45]
+[12:34]
+[Verse 2]
+[Bad 1:99]
+Lyrics with [1:23] in the middle
+[Outro]
+";
+        let parsed = parse_song_content(content);
+        assert_eq!(
+            parsed.scroll_events,
+            vec![
+                ScrollEvent { time_seconds: 0, line_index: 1 },
+                ScrollEvent { time_seconds: 20, line_index: 4 },
+                ScrollEvent { time_seconds: 49, line_index: 6 },
+                ScrollEvent { time_seconds: 130, line_index: 8 },
+                ScrollEvent { time_seconds: 165, line_index: 9 },
+                ScrollEvent { time_seconds: 754, line_index: 10 },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_mixed_bracket_and_legacy_timestamps() {
+        let content = "#: 0:00\n[Intro]\n[Verse 1 0:20]\n#: 0:45\n[Bridge 2:10]\n";
+        let parsed = parse_song_content(content);
+        assert_eq!(
+            parsed.scroll_events,
+            vec![
+                ScrollEvent { time_seconds: 0, line_index: 0 },
+                ScrollEvent { time_seconds: 20, line_index: 2 },
+                ScrollEvent { time_seconds: 45, line_index: 3 },
+                ScrollEvent { time_seconds: 130, line_index: 4 },
+            ]
+        );
     }
 
     #[test]

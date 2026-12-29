@@ -92,8 +92,8 @@ impl ChordsWindow {
         let window = Window::builder()
             .title("Chord Diagrams")
             .transient_for(parent)
-            .default_width(1260)
-            .default_height(720)
+            .default_width(1430)
+            .default_height(740)
             .destroy_with_parent(false)
             .hide_on_close(true)
             .build();

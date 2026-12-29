@@ -68,7 +68,9 @@ pub struct Widgets {
     pub suppress_cursor_sync: Rc<Cell<bool>>,
     pub is_loading_file: Rc<Cell<bool>>,
     pub start_stop_button: Button,
+    pub prev_section_button: Button,
     pub pause_button: Button,
+    pub next_section_button: Button,
     pub rewind_button: Button,
     pub forward_button: Button,
     pub warmup_entry: Entry,
@@ -81,6 +83,8 @@ pub struct Widgets {
     pub loop_start_entry: Entry,
     pub loop_end_entry: Entry,
     pub loop_play_button: Button,
+    pub loop_section_check: CheckButton,
+    pub loop_break_entry: Entry,
     pub mp3_check: CheckButton,
     pub mp3_path_entry: Entry,
     pub image_path_entry: Entry,
@@ -102,6 +106,7 @@ pub struct AppState {
     pub total_time_seconds: i32,
     pub has_explicit_time: bool,
     pub scroll_events: Vec<ScrollEvent>,
+    pub end_line_index: Option<usize>,
     pub audio: AudioManager,
     pub timer_source: Option<glib::SourceId>,
     pub metronome_source: Option<glib::SourceId>,
@@ -111,6 +116,8 @@ pub struct AppState {
     pub is_loop_paused: bool,
     pub loop_bounds: (i32, i32),
     pub loop_timer_source: Option<glib::SourceId>,
+    pub loop_break_source: Option<glib::SourceId>,
+    pub loop_break_remaining: u32,
 }
 
 const CSS_DATA: &str = "
@@ -269,11 +276,23 @@ fn build_ui(app: &Application) {
     let start_stop_button = Button::builder().label("Start/Stop").build();
     toolbar_box.append(&start_stop_button);
 
+    let prev_section_button = Button::builder()
+        .icon_name("media-skip-backward-symbolic")
+        .tooltip_text("Previous Section")
+        .build();
+    toolbar_box.append(&prev_section_button);
+
     let pause_button = Button::builder()
-        .label("Pause")
+        .icon_name("media-playback-pause-symbolic")
         .tooltip_text("Pause / Resume (Ctrl+Space)")
         .build();
     toolbar_box.append(&pause_button);
+
+    let next_section_button = Button::builder()
+        .icon_name("media-skip-forward-symbolic")
+        .tooltip_text("Next Section")
+        .build();
+    toolbar_box.append(&next_section_button);
 
     let rewind_button = Button::builder().label("<< -10s").tooltip_text("Rewind 10 seconds").build();
     toolbar_box.append(&rewind_button);
@@ -287,7 +306,13 @@ fn build_ui(app: &Application) {
     let warmup_label = Label::new(Some("Warmup:"));
     toolbar_box.append(&warmup_label);
 
-    let warmup_entry = Entry::builder().text("4").width_chars(4).build();
+    let warmup_entry = Entry::builder()
+        .text("4")
+        .width_chars(2)
+        .max_width_chars(2)
+        .max_length(2)
+        .xalign(0.5)
+        .build();
     toolbar_box.append(&warmup_entry);
 
     let sep1 = Separator::new(Orientation::Vertical);
@@ -299,7 +324,13 @@ fn build_ui(app: &Application) {
     let bpm_label = Label::new(Some("BPM:"));
     toolbar_box.append(&bpm_label);
 
-    let bpm_entry = Entry::builder().text("120").width_chars(5).build();
+    let bpm_entry = Entry::builder()
+        .text("120")
+        .width_chars(3)
+        .max_width_chars(3)
+        .max_length(3)
+        .xalign(0.5)
+        .build();
     toolbar_box.append(&bpm_entry);
 
     let initial_metronome_volume = load_metronome_volume(&default_config_path());
@@ -400,7 +431,14 @@ fn build_ui(app: &Application) {
     let time_label = Label::new(Some("Time:"));
     scrubber_box.append(&time_label);
 
-    let time_entry = Entry::builder().text("0:00").width_chars(5).editable(false).build();
+    let time_entry = Entry::builder()
+        .text("0:00")
+        .width_chars(6)
+        .max_width_chars(6)
+        .max_length(6)
+        .xalign(0.5)
+        .editable(false)
+        .build();
     scrubber_box.append(&time_entry);
 
     // Progress / Scrub Slider
@@ -417,7 +455,13 @@ fn build_ui(app: &Application) {
     let total_time_label = Label::new(Some("Total Time:"));
     scrubber_box.append(&total_time_label);
 
-    let total_time_entry = Entry::builder().text("3:00").width_chars(5).build();
+    let total_time_entry = Entry::builder()
+        .text("3:00")
+        .width_chars(6)
+        .max_width_chars(6)
+        .max_length(6)
+        .xalign(0.5)
+        .build();
     scrubber_box.append(&total_time_entry);
 
     let sep_loop = Separator::new(Orientation::Vertical);
@@ -435,7 +479,10 @@ fn build_ui(app: &Application) {
 
     let loop_start_entry = Entry::builder()
         .placeholder_text("0:00")
-        .width_chars(5)
+        .width_chars(6)
+        .max_width_chars(6)
+        .max_length(6)
+        .xalign(0.5)
         .sensitive(false)
         .tooltip_text("Loop start time (M:SS or SS)")
         .build();
@@ -446,7 +493,10 @@ fn build_ui(app: &Application) {
 
     let loop_end_entry = Entry::builder()
         .placeholder_text("0:30")
-        .width_chars(5)
+        .width_chars(6)
+        .max_width_chars(6)
+        .max_length(6)
+        .xalign(0.5)
         .sensitive(false)
         .tooltip_text("Loop end time (M:SS or SS)")
         .build();
@@ -458,6 +508,30 @@ fn build_ui(app: &Application) {
         .tooltip_text("Play / Pause loop")
         .build();
     scrubber_box.append(&loop_play_button);
+
+    let sep_section_loop = Separator::new(Orientation::Vertical);
+    scrubber_box.append(&sep_section_loop);
+
+    let loop_section_check = CheckButton::builder()
+        .label("Section")
+        .active(false)
+        .tooltip_text("Loop the current timestamped section during playback")
+        .build();
+    scrubber_box.append(&loop_section_check);
+
+    let loop_break_label = Label::new(Some("Break:"));
+    scrubber_box.append(&loop_break_label);
+
+    let loop_break_entry = Entry::builder()
+        .text("0")
+        .width_chars(2)
+        .max_width_chars(2)
+        .max_length(2)
+        .xalign(0.5)
+        .sensitive(false)
+        .tooltip_text("Metronome break beats between loops (0 for none)")
+        .build();
+    scrubber_box.append(&loop_break_entry);
 
     root_box.append(&scrubber_box);
 
@@ -626,7 +700,9 @@ fn build_ui(app: &Application) {
         suppress_cursor_sync: Rc::new(Cell::new(false)),
         is_loading_file: Rc::new(Cell::new(false)),
         start_stop_button: start_stop_button.clone(),
+        prev_section_button: prev_section_button.clone(),
         pause_button: pause_button.clone(),
+        next_section_button: next_section_button.clone(),
         rewind_button: rewind_button.clone(),
         forward_button: forward_button.clone(),
         warmup_entry: warmup_entry.clone(),
@@ -639,6 +715,8 @@ fn build_ui(app: &Application) {
         loop_start_entry: loop_start_entry.clone(),
         loop_end_entry: loop_end_entry.clone(),
         loop_play_button: loop_play_button.clone(),
+        loop_section_check: loop_section_check.clone(),
+        loop_break_entry: loop_break_entry.clone(),
         mp3_check: mp3_check.clone(),
         mp3_path_entry: mp3_path_entry.clone(),
         image_path_entry: image_path_entry.clone(),
@@ -663,6 +741,7 @@ fn build_ui(app: &Application) {
         total_time_seconds: DEFAULT_TOTAL_TIME_SECONDS,
         has_explicit_time: false,
         scroll_events: Vec::new(),
+        end_line_index: None,
         audio,
         timer_source: None,
         metronome_source: None,
@@ -672,6 +751,8 @@ fn build_ui(app: &Application) {
         is_loop_paused: false,
         loop_bounds: (0, 0),
         loop_timer_source: None,
+        loop_break_source: None,
+        loop_break_remaining: 0,
     }));
 
     // Flag to prevent recursive feedback loop when timer updates the slider
@@ -687,12 +768,40 @@ fn build_ui(app: &Application) {
         toggle_scrolling_metronome(&state_ss, &wid_ss, &upd_ss);
     });
 
+    // Previous Section
+    let state_ps = state.clone();
+    let wid_ps = widgets.clone();
+    let upd_ps = is_updating_slider.clone();
+    prev_section_button.connect_clicked(move |_| {
+        let target = {
+            let s = state_ps.borrow();
+            previous_section_time(s.current_time_seconds, &s.scroll_events)
+        };
+        if let Some(t) = target {
+            seek_to_time(t, &state_ps, &wid_ps, &upd_ps);
+        }
+    });
+
     // Pause/Resume
     let state_pr = state.clone();
     let wid_pr = widgets.clone();
     let upd_pr = is_updating_slider.clone();
     pause_button.connect_clicked(move |_| {
         pause_resume(&state_pr, &wid_pr, &upd_pr);
+    });
+
+    // Next Section
+    let state_ns = state.clone();
+    let wid_ns = widgets.clone();
+    let upd_ns = is_updating_slider.clone();
+    next_section_button.connect_clicked(move |_| {
+        let target = {
+            let s = state_ns.borrow();
+            next_section_time(s.current_time_seconds, &s.scroll_events)
+        };
+        if let Some(t) = target {
+            seek_to_time(t, &state_ns, &wid_ns, &upd_ns);
+        }
     });
 
     // Slider scrub (rewind / fast-forward by dragging or clicking)
@@ -790,6 +899,7 @@ fn build_ui(app: &Application) {
         let active = btn.is_active();
         if active {
             stop_all(&state_lp, &wid_lp, &upd_lp);
+            wid_lp.loop_section_check.set_active(false);
             println!("Loop mode enabled.");
         } else {
             stop_loop(&state_lp, &wid_lp);
@@ -798,8 +908,21 @@ fn build_ui(app: &Application) {
         wid_lp.loop_start_entry.set_sensitive(active);
         wid_lp.loop_end_entry.set_sensitive(active);
         wid_lp.loop_play_button.set_sensitive(active);
+        wid_lp.loop_section_check.set_sensitive(!active);
         wid_lp.start_stop_button.set_sensitive(!active);
         wid_lp.pause_button.set_sensitive(!active);
+        sync_loop_break_sensitivity(&wid_lp);
+    });
+
+    // Section loop checkbox toggle
+    let wid_ls = widgets.clone();
+    loop_section_check.connect_toggled(move |btn| {
+        sync_loop_break_sensitivity(&wid_ls);
+        if btn.is_active() {
+            println!("Section loop enabled.");
+        } else {
+            println!("Section loop disabled.");
+        }
     });
 
     // Loop independent Play / Pause button
@@ -849,11 +972,15 @@ fn build_ui(app: &Application) {
         };
         wid_font.font_tag.set_property("size-points", size);
         apply_syntax_highlighting(&wid_font);
-        let (current_time, events) = {
+        let (current_time, events, end_line_index) = {
             let state = state_font.borrow();
-            (state.current_time_seconds, state.scroll_events.clone())
+            (
+                state.current_time_seconds,
+                state.scroll_events.clone(),
+                state.end_line_index,
+            )
         };
-        refresh_active_section(current_time, &events, &wid_font);
+        refresh_active_section(current_time, &events, end_line_index, &wid_font);
     });
 
     // New file
@@ -1009,16 +1136,21 @@ fn build_ui(app: &Application) {
         if !wid_hl.is_loading_file.get() {
             let text = buf.text(&buf.start_iter(), &buf.end_iter(), false);
             let parsed = parse_song_content(&text);
-            let (current_time, events) = {
+            let (current_time, events, end_line_index) = {
                 let mut state = state_hl.borrow_mut();
                 state.scroll_events = parsed.scroll_events;
-                (state.current_time_seconds, state.scroll_events.clone())
+                state.end_line_index = parsed.end_line_index;
+                (
+                    state.current_time_seconds,
+                    state.scroll_events.clone(),
+                    state.end_line_index,
+                )
             };
             let start = buf.start_iter();
             let end = buf.end_iter();
             buf.remove_tag(&wid_hl.active_section_tag, &start, &end);
             wid_hl.active_section_range.set(None);
-            update_active_section(current_time, &events, &wid_hl);
+            update_active_section(current_time, &events, end_line_index, &wid_hl);
         }
         is_high.set(false);
     });
@@ -1495,6 +1627,7 @@ fn prepare_scroll_data(state: &mut AppState, widgets: &Widgets) {
     let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
     let parsed = parse_song_content(&text);
     state.scroll_events = parsed.scroll_events;
+    state.end_line_index = parsed.end_line_index;
     println!("Found and sorted {} scroll events.", state.scroll_events.len());
 }
 
@@ -1624,15 +1757,215 @@ fn start_main_process(
     state_rc.borrow_mut().timer_source = Some(timer_source);
 }
 
+fn current_bpm_interval(widgets: &Widgets) -> Duration {
+    let bpm = widgets
+        .bpm_entry
+        .text()
+        .parse::<u32>()
+        .unwrap_or(120)
+        .max(1);
+    Duration::from_millis((60000.0 / bpm as f64).round() as u64)
+}
+
+fn parse_loop_break_ticks(widgets: &Widgets) -> u32 {
+    widgets
+        .loop_break_entry
+        .text()
+        .trim()
+        .parse::<u32>()
+        .unwrap_or(0)
+}
+
+fn sync_loop_break_sensitivity(widgets: &Widgets) {
+    let active = widgets.loop_check.is_active() || widgets.loop_section_check.is_active();
+    widgets.loop_break_entry.set_sensitive(active);
+}
+
+fn previous_section_time(current_time: i32, events: &[ScrollEvent]) -> Option<i32> {
+    let active_time = events
+        .iter()
+        .filter(|e| e.time_seconds <= current_time)
+        .map(|e| e.time_seconds)
+        .max()?;
+    events
+        .iter()
+        .filter(|e| e.time_seconds < active_time)
+        .map(|e| e.time_seconds)
+        .max()
+        .or(Some(active_time))
+}
+
+fn next_section_time(current_time: i32, events: &[ScrollEvent]) -> Option<i32> {
+    events
+        .iter()
+        .filter(|e| e.time_seconds > current_time)
+        .map(|e| e.time_seconds)
+        .min()
+}
+
+fn current_section_bounds(
+    time_seconds: i32,
+    total_time_seconds: i32,
+    events: &[ScrollEvent],
+) -> Option<(i32, i32)> {
+    let active_idx = events.iter().rposition(|e| e.time_seconds <= time_seconds)?;
+    let start = events[active_idx].time_seconds;
+    let end = events
+        .iter()
+        .filter(|e| e.time_seconds > start)
+        .map(|e| e.time_seconds)
+        .min()
+        .unwrap_or(total_time_seconds);
+    (end > start).then_some((start, end))
+}
+
+fn restart_main_timers(
+    state_rc: &Rc<RefCell<AppState>>,
+    widgets: &Widgets,
+    is_updating_slider: &Rc<Cell<bool>>,
+) {
+    let beat_interval = current_bpm_interval(widgets);
+    let mut state = state_rc.borrow_mut();
+
+    if let Some(id) = state.metronome_source.take() {
+        id.remove();
+    }
+    if let Some(id) = state.timer_source.take() {
+        id.remove();
+    }
+
+    let state_met = state_rc.clone();
+    let wid_met = widgets.clone();
+    let met_source = glib::timeout_add_local(beat_interval, move || {
+        let state = state_met.borrow();
+        if wid_met.metronome_check.is_active() {
+            state.audio.play_tick();
+        }
+        glib::ControlFlow::Continue
+    });
+    state.metronome_source = Some(met_source);
+
+    let state_timer = state_rc.clone();
+    let wid_timer = widgets.clone();
+    let upd_timer = is_updating_slider.clone();
+    let timer_source = glib::timeout_add_local(Duration::from_millis(1000), move || {
+        update_timer(&state_timer, &wid_timer, &upd_timer)
+    });
+    state.timer_source = Some(timer_source);
+}
+
+fn start_metronome_break<F>(
+    state_rc: &Rc<RefCell<AppState>>,
+    widgets: &Widgets,
+    break_ticks: u32,
+    on_complete: F,
+) where
+    F: Fn() + 'static,
+{
+    let beat_interval = current_bpm_interval(widgets);
+    {
+        let mut state = state_rc.borrow_mut();
+        if let Some(id) = state.loop_break_source.take() {
+            id.remove();
+        }
+        state.loop_break_remaining = break_ticks;
+        if widgets.metronome_check.is_active() {
+            state.audio.play_tick();
+        }
+    }
+
+    let state_b = state_rc.clone();
+    let wid_b = widgets.clone();
+    let break_source = glib::timeout_add_local(beat_interval, move || {
+        let mut state = state_b.borrow_mut();
+        if state.loop_break_remaining > 1 {
+            state.loop_break_remaining -= 1;
+            if wid_b.metronome_check.is_active() {
+                state.audio.play_tick();
+            }
+            glib::ControlFlow::Continue
+        } else {
+            state.loop_break_remaining = 0;
+            state.loop_break_source = None;
+            drop(state);
+            on_complete();
+            glib::ControlFlow::Break
+        }
+    });
+    state_rc.borrow_mut().loop_break_source = Some(break_source);
+}
+
 fn update_timer(
     state_rc: &Rc<RefCell<AppState>>,
     widgets: &Widgets,
     is_updating_slider: &Rc<Cell<bool>>,
 ) -> glib::ControlFlow {
     let mut state = state_rc.borrow_mut();
-    state.current_time_seconds += 1;
-    let curr = state.current_time_seconds;
+    let prev_time = state.current_time_seconds;
+    let next_time = prev_time + 1;
     let total = state.total_time_seconds;
+
+    if widgets.loop_section_check.is_active() {
+        if let Some((section_start, section_end)) =
+            current_section_bounds(prev_time, total, &state.scroll_events)
+        {
+            if next_time >= section_end {
+                state.current_time_seconds = section_start;
+                widgets
+                    .time_entry
+                    .set_text(&format_seconds_to_time(section_start));
+                is_updating_slider.set(true);
+                widgets.time_slider.set_value(section_start as f64);
+                is_updating_slider.set(false);
+                scroll_to_time(section_start, &state, widgets);
+                update_active_section(
+                    section_start,
+                    &state.scroll_events,
+                    state.end_line_index,
+                    widgets,
+                );
+                state.audio.seek_mp3(Duration::from_secs(section_start as u64));
+
+                let break_ticks = parse_loop_break_ticks(widgets);
+                if break_ticks > 0 {
+                    state.audio.pause_mp3();
+                    if let Some(id) = state.metronome_source.take() {
+                        id.remove();
+                    }
+                    state.timer_source = None;
+                    drop(state);
+
+                    let state_done = state_rc.clone();
+                    let wid_done = widgets.clone();
+                    let upd_done = is_updating_slider.clone();
+                    start_metronome_break(state_rc, widgets, break_ticks, move || {
+                        {
+                            let state = state_done.borrow();
+                            if !state.is_running || state.is_paused {
+                                return;
+                            }
+                            if wid_done.metronome_check.is_active() {
+                                state.audio.play_start_tick();
+                            }
+                            if wid_done.mp3_check.is_active() {
+                                state.audio.resume_mp3();
+                            }
+                        }
+                        restart_main_timers(&state_done, &wid_done, &upd_done);
+                    });
+                    return glib::ControlFlow::Break;
+                }
+
+                if widgets.mp3_check.is_active() {
+                    state.audio.resume_mp3();
+                }
+                return glib::ControlFlow::Continue;
+            }
+        }
+    }
+
+    state.current_time_seconds = next_time;
+    let curr = next_time;
 
     widgets.time_entry.set_text(&format_seconds_to_time(curr));
 
@@ -1656,7 +1989,7 @@ fn update_timer(
             widgets.text_view.scroll_to_iter(&mut iter, 0.0, true, 0.0, 0.0);
         }
     }
-    update_active_section(curr, &state.scroll_events, widgets);
+    update_active_section(curr, &state.scroll_events, state.end_line_index, widgets);
 
     if curr >= total {
         println!("Total time reached. Stopping all.");
@@ -1674,24 +2007,49 @@ fn seek_to_time(
     widgets: &Widgets,
     is_updating_slider: &Rc<Cell<bool>>,
 ) {
-    let mut state = state_rc.borrow_mut();
-    let total = state.total_time_seconds;
-    let clamped_time = new_time.clamp(0, total.max(0));
-    state.current_time_seconds = clamped_time;
+    let (should_restart_timers, should_restart_loop_timer) = {
+        let mut state = state_rc.borrow_mut();
+        if let Some(id) = state.loop_break_source.take() {
+            id.remove();
+            state.loop_break_remaining = 0;
+        }
+        let total = state.total_time_seconds;
+        let clamped_time = new_time.clamp(0, total.max(0));
+        state.current_time_seconds = clamped_time;
 
-    widgets.time_entry.set_text(&format_seconds_to_time(clamped_time));
+        widgets.time_entry.set_text(&format_seconds_to_time(clamped_time));
 
-    is_updating_slider.set(true);
-    widgets.time_slider.set_value(clamped_time as f64);
-    is_updating_slider.set(false);
+        is_updating_slider.set(true);
+        widgets.time_slider.set_value(clamped_time as f64);
+        is_updating_slider.set(false);
 
-    scroll_to_time(clamped_time, &state, widgets);
-    update_active_section(clamped_time, &state.scroll_events, widgets);
+        scroll_to_time(clamped_time, &state, widgets);
+        update_active_section(
+            clamped_time,
+            &state.scroll_events,
+            state.end_line_index,
+            widgets,
+        );
 
-    state.audio.seek_mp3(Duration::from_secs(clamped_time as u64));
+        state.audio.seek_mp3(Duration::from_secs(clamped_time as u64));
 
-    if state.is_running && !state.is_paused && widgets.mp3_check.is_active() {
-        state.audio.resume_mp3();
+        if ((state.is_running && !state.is_paused)
+            || (state.is_loop_playing && !state.is_loop_paused))
+            && widgets.mp3_check.is_active()
+        {
+            state.audio.resume_mp3();
+        }
+        (
+            state.is_running && !state.is_paused && state.timer_source.is_none(),
+            state.is_loop_playing && !state.is_loop_paused && state.loop_timer_source.is_none(),
+        )
+    };
+
+    if should_restart_timers {
+        restart_main_timers(state_rc, widgets, is_updating_slider);
+    }
+    if should_restart_loop_timer {
+        start_loop_timer(state_rc, widgets, is_updating_slider);
     }
 }
 
@@ -1716,23 +2074,38 @@ fn scroll_to_time(time_seconds: i32, state: &AppState, widgets: &Widgets) {
     }
 }
 
-/// Highlights the text from the current timestamp marker up to the next marker.
-fn update_active_section(time_seconds: i32, events: &[ScrollEvent], widgets: &Widgets) {
+fn compute_active_section_range(
+    time_seconds: i32,
+    events: &[ScrollEvent],
+    end_line_index: Option<usize>,
+    line_count: i32,
+) -> Option<(i32, i32)> {
+    let active_index = events.iter().rposition(|event| event.time_seconds <= time_seconds)?;
+    let event = &events[active_index];
+    if end_line_index.is_some_and(|end_idx| event.line_index >= end_idx) {
+        return None;
+    }
+    let next_line = events
+        .iter()
+        .filter(|next| next.line_index > event.line_index)
+        .map(|next| next.line_index)
+        .chain(end_line_index.filter(|&line| line > event.line_index))
+        .min();
+    let start_line = event.line_index as i32;
+    let end_line = next_line.map(|line| line as i32).unwrap_or(line_count);
+    (start_line < end_line).then_some((start_line, end_line))
+}
+
+/// Highlights the text from the current timestamp marker up to the next marker or `[end]`.
+fn update_active_section(
+    time_seconds: i32,
+    events: &[ScrollEvent],
+    end_line_index: Option<usize>,
+    widgets: &Widgets,
+) {
     let buffer = &widgets.text_buffer;
-    let active_index = events.iter().rposition(|event| event.time_seconds <= time_seconds);
-    let next_range = active_index.and_then(|index| {
-        let event = &events[index];
-        let next_line = events
-            .iter()
-            .filter(|next| next.line_index > event.line_index)
-            .min_by_key(|next| next.line_index)
-            .map(|next| next.line_index);
-        let start_line = event.line_index as i32;
-        let end_line = next_line
-            .map(|line| line as i32)
-            .unwrap_or_else(|| buffer.line_count());
-        (start_line < end_line).then_some((start_line, end_line))
-    });
+    let next_range =
+        compute_active_section_range(time_seconds, events, end_line_index, buffer.line_count());
 
     let previous_range = widgets.active_section_range.get();
     if previous_range == next_range {
@@ -1785,13 +2158,18 @@ fn apply_section_tag_to_lines(
     }
 }
 
-fn refresh_active_section(time_seconds: i32, events: &[ScrollEvent], widgets: &Widgets) {
+fn refresh_active_section(
+    time_seconds: i32,
+    events: &[ScrollEvent],
+    end_line_index: Option<usize>,
+    widgets: &Widgets,
+) {
     let buffer = &widgets.text_buffer;
     let start = buffer.start_iter();
     let end = buffer.end_iter();
     buffer.remove_tag(&widgets.active_section_tag, &start, &end);
     widgets.active_section_range.set(None);
-    update_active_section(time_seconds, events, widgets);
+    update_active_section(time_seconds, events, end_line_index, widgets);
 }
 
 fn pause_resume(
@@ -1817,40 +2195,32 @@ fn pause_resume(
         if let Some(id) = state.warmup_source.take() {
             id.remove();
         }
+        if let Some(id) = state.loop_break_source.take() {
+            id.remove();
+        }
+        state.loop_break_remaining = 0;
 
-        widgets.pause_button.set_label("Resume");
+        widgets
+            .pause_button
+            .set_icon_name("media-playback-start-symbolic");
+        widgets
+            .pause_button
+            .set_tooltip_text(Some("Resume (Ctrl+Space)"));
         println!("Paused.");
     } else {
-        state.audio.resume_mp3();
+        if widgets.mp3_check.is_active() {
+            state.audio.resume_mp3();
+        }
+        drop(state);
 
-        let bpm = widgets
-            .bpm_entry
-            .text()
-            .parse::<u32>()
-            .unwrap_or(120)
-            .max(1);
-        let beat_interval = Duration::from_millis((60000.0 / bpm as f64).round() as u64);
+        restart_main_timers(state_rc, widgets, is_updating_slider);
 
-        let state_met = state_rc.clone();
-        let wid_met = widgets.clone();
-        let met_source = glib::timeout_add_local(beat_interval, move || {
-            let state = state_met.borrow();
-            if wid_met.metronome_check.is_active() {
-                state.audio.play_tick();
-            }
-            glib::ControlFlow::Continue
-        });
-        state.metronome_source = Some(met_source);
-
-        let state_timer = state_rc.clone();
-        let wid_timer = widgets.clone();
-        let upd_timer = is_updating_slider.clone();
-        let timer_source = glib::timeout_add_local(Duration::from_millis(1000), move || {
-            update_timer(&state_timer, &wid_timer, &upd_timer)
-        });
-        state.timer_source = Some(timer_source);
-
-        widgets.pause_button.set_label("Pause");
+        widgets
+            .pause_button
+            .set_icon_name("media-playback-pause-symbolic");
+        widgets
+            .pause_button
+            .set_tooltip_text(Some("Pause / Resume (Ctrl+Space)"));
         println!("Resumed.");
     }
 }
@@ -1864,7 +2234,7 @@ fn stop_all(
     state.is_running = false;
     state.is_paused = false;
     state.current_time_seconds = 0;
-    update_active_section(0, &state.scroll_events, widgets);
+    update_active_section(0, &state.scroll_events, state.end_line_index, widgets);
 
     state.audio.stop_mp3();
 
@@ -1883,8 +2253,19 @@ fn stop_all(
         println!("Metronome stopped.");
     }
 
+    if let Some(id) = state.loop_break_source.take() {
+        id.remove();
+        println!("Loop break stopped.");
+    }
+    state.loop_break_remaining = 0;
+
     widgets.start_stop_button.remove_css_class("running-btn");
-    widgets.pause_button.set_label("Pause");
+    widgets
+        .pause_button
+        .set_icon_name("media-playback-pause-symbolic");
+    widgets
+        .pause_button
+        .set_tooltip_text(Some("Pause / Resume (Ctrl+Space)"));
     widgets.time_entry.set_text("0:00");
 
     is_updating_slider.set(true);
@@ -1933,7 +2314,6 @@ fn start_loop_timer(
         let is_empty = state.audio.is_mp3_empty();
         if is_empty || pos >= Duration::from_secs(loop_end as u64) {
             state.audio.seek_mp3(Duration::from_secs(loop_start as u64));
-            state.audio.resume_mp3();
             state.current_time_seconds = loop_start;
             wid_t
                 .time_entry
@@ -1942,7 +2322,39 @@ fn start_loop_timer(
             wid_t.time_slider.set_value(loop_start as f64);
             upd_t.set(false);
             scroll_to_time(loop_start, &state, &wid_t);
-            update_active_section(loop_start, &state.scroll_events, &wid_t);
+            update_active_section(
+                loop_start,
+                &state.scroll_events,
+                state.end_line_index,
+                &wid_t,
+            );
+
+            let break_ticks = parse_loop_break_ticks(&wid_t);
+            if break_ticks > 0 {
+                state.audio.pause_mp3();
+                state.loop_timer_source = None;
+                drop(state);
+
+                let state_done = state_t.clone();
+                let wid_done = wid_t.clone();
+                let upd_done = upd_t.clone();
+                start_metronome_break(&state_t, &wid_t, break_ticks, move || {
+                    {
+                        let state = state_done.borrow();
+                        if !state.is_loop_playing || state.is_loop_paused {
+                            return;
+                        }
+                        if wid_done.metronome_check.is_active() {
+                            state.audio.play_start_tick();
+                        }
+                        state.audio.resume_mp3();
+                    }
+                    start_loop_timer(&state_done, &wid_done, &upd_done);
+                });
+                return glib::ControlFlow::Break;
+            }
+
+            state.audio.resume_mp3();
             return glib::ControlFlow::Continue;
         }
 
@@ -1955,7 +2367,7 @@ fn start_loop_timer(
             upd_t.set(true);
             wid_t.time_slider.set_value(curr_sec as f64);
             upd_t.set(false);
-            update_active_section(curr_sec, &state.scroll_events, &wid_t);
+            update_active_section(curr_sec, &state.scroll_events, state.end_line_index, &wid_t);
             for event in &state.scroll_events {
                 if event.time_seconds == curr_sec {
                     let target_line = (event.line_index as i32).saturating_sub(6);
@@ -1994,6 +2406,10 @@ fn toggle_loop_play_pause(
         if let Some(id) = state.loop_timer_source.take() {
             id.remove();
         }
+        if let Some(id) = state.loop_break_source.take() {
+            id.remove();
+        }
+        state.loop_break_remaining = 0;
         widgets.loop_play_button.set_label("Play");
         widgets.loop_play_button.remove_css_class("running-btn");
         println!("Loop paused.");
@@ -2060,7 +2476,12 @@ fn toggle_loop_play_pause(
         state.audio.seek_mp3(Duration::from_secs(loop_start as u64));
         state.audio.resume_mp3();
         scroll_to_time(loop_start, &state, widgets);
-        update_active_section(loop_start, &state.scroll_events, widgets);
+        update_active_section(
+            loop_start,
+            &state.scroll_events,
+            state.end_line_index,
+            widgets,
+        );
     }
 
     widgets
@@ -2085,12 +2506,18 @@ fn toggle_loop_play_pause(
 
 fn stop_loop(state_rc: &Rc<RefCell<AppState>>, widgets: &Widgets) {
     let mut state = state_rc.borrow_mut();
-    let was_active = state.is_loop_playing || state.loop_timer_source.is_some();
+    let was_active = state.is_loop_playing
+        || state.loop_timer_source.is_some()
+        || state.loop_break_source.is_some();
     state.is_loop_playing = false;
     state.is_loop_paused = false;
     if let Some(id) = state.loop_timer_source.take() {
         id.remove();
     }
+    if let Some(id) = state.loop_break_source.take() {
+        id.remove();
+    }
+    state.loop_break_remaining = 0;
     if was_active {
         state.audio.stop_mp3();
         println!("Loop stopped.");
@@ -2300,10 +2727,16 @@ fn load_file_content(
             {
                 let mut state = state_rc.borrow_mut();
                 state.scroll_events = parsed.scroll_events;
+                state.end_line_index = parsed.end_line_index;
             }
             {
                 let state = state_rc.borrow();
-                update_active_section(state.current_time_seconds, &state.scroll_events, widgets);
+                update_active_section(
+                    state.current_time_seconds,
+                    &state.scroll_events,
+                    state.end_line_index,
+                    widgets,
+                );
             }
 
             // Load remembered chord variants for hover previews
@@ -2789,6 +3222,59 @@ fn open_image_with_xdg(state_rc: &Rc<RefCell<AppState>>, widgets: &Widgets) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_compute_active_section_range_respects_end_marker() {
+        let events = vec![
+            ScrollEvent { time_seconds: 0, line_index: 2 },
+            ScrollEvent { time_seconds: 30, line_index: 8 },
+            ScrollEvent { time_seconds: 90, line_index: 16 },
+        ];
+        // Without [end], section stops at next marker (line 16), and last section runs to end (line 20)
+        assert_eq!(compute_active_section_range(35, &events, None, 20), Some((8, 16)));
+        assert_eq!(compute_active_section_range(95, &events, None, 20), Some((16, 20)));
+        // With [end] on line 12, highlight stops before line 12
+        assert_eq!(compute_active_section_range(35, &events, Some(12), 20), Some((8, 12)));
+        // Earlier section still stops at next section marker before [end]
+        assert_eq!(compute_active_section_range(10, &events, Some(12), 20), Some((2, 8)));
+        // Section starting at/after [end] does not highlight
+        assert_eq!(compute_active_section_range(95, &events, Some(12), 20), None);
+        assert_eq!(compute_active_section_range(95, &events, Some(16), 20), None);
+    }
+
+    #[test]
+    fn test_section_navigation_and_bounds() {
+        let events = vec![
+            ScrollEvent { time_seconds: 0, line_index: 5 },
+            ScrollEvent { time_seconds: 20, line_index: 15 },
+            ScrollEvent { time_seconds: 49, line_index: 30 },
+            ScrollEvent { time_seconds: 49, line_index: 31 },
+            ScrollEvent { time_seconds: 78, line_index: 45 },
+        ];
+
+        assert_eq!(previous_section_time(55, &events), Some(20));
+        assert_eq!(previous_section_time(49, &events), Some(20));
+        assert_eq!(previous_section_time(20, &events), Some(0));
+        assert_eq!(previous_section_time(5, &events), Some(0));
+        assert_eq!(previous_section_time(0, &events), Some(0));
+
+        assert_eq!(next_section_time(0, &events), Some(20));
+        assert_eq!(next_section_time(20, &events), Some(49));
+        assert_eq!(next_section_time(49, &events), Some(78));
+        assert_eq!(next_section_time(78, &events), None);
+
+        assert_eq!(current_section_bounds(0, 180, &events), Some((0, 20)));
+        assert_eq!(current_section_bounds(35, 180, &events), Some((20, 49)));
+        assert_eq!(current_section_bounds(49, 180, &events), Some((49, 78)));
+        assert_eq!(current_section_bounds(78, 180, &events), Some((78, 180)));
+        assert_eq!(current_section_bounds(180, 180, &events), Some((78, 180)));
+
+        let later_start = vec![ScrollEvent { time_seconds: 10, line_index: 5 }];
+        assert_eq!(previous_section_time(5, &later_start), None);
+        assert_eq!(next_section_time(5, &later_start), Some(10));
+        assert_eq!(current_section_bounds(5, 180, &later_start), None);
+        assert_eq!(current_section_bounds(10, 180, &later_start), Some((10, 180)));
+    }
 
     #[test]
     fn test_resolve_new_song_paths() {

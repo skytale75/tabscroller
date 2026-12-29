@@ -5,8 +5,9 @@ CC: House at Pooh Corner.jpg
 
 Tuning: E A D G B E
 Capo: 2
-#: 0:01
-[Intro]
+
+
+[Intro 0:00]
     D               Em7             F#m7            G 
 e|--------2-------|--------0-------|--------2-------|--------3-------|
 B|------3---3-----|------3---3-----|------2---2-----|------3---3-----|
@@ -23,8 +24,7 @@ D|----------|
 A|-11-7-4-2-|
 E|----------|
 
-#: 0:20
-[Verse 1]
+[Verse 1 0:22]
 D           Em        F#m       Bm
 Christopher Robin and I walked along
        G           A         D
@@ -38,8 +38,8 @@ But I wandered much further today than I should
       G                         A
 And I can't seem to find my way back to the wood
  
-#: 0:49
-[Chorus]
+
+[Chorus 0:50]
 D           D/C#  D/B      A
 So help me if you can I've got to get
 D           D/C#          D/B        A
@@ -51,8 +51,8 @@ Count all the bees in the hive, chase all the clouds from the sky
 G           A       Bm                    C
 Back to the days of Christopher Robin and Pooh
  
-#: 1:18
-[Verse 2]
+
+[Verse 2 1:20]
 D           Em        F#m       Bm
 Winnie the Pooh doesn't know what to do
        G           A         D
@@ -66,8 +66,8 @@ So I sent him to ask of the owl if he's there
       G                         A
 How to loosen a jar from the nose of a bear
  
-#: 1:49
-[Chorus]
+
+[Chorus 1:49]
 D           D/C#  D/B      A
 So help me if you can I've got to get
 D           D/C#          D/B        A
@@ -80,11 +80,11 @@ G           A       Bm                    C
 Back to the days of Christopher Robin and Pooh
  
  
-[Bridge]
+[Bridge 2:20]
 FM7   Bb   FM7   Bb   A
 
-#: 3:06
-[Chorus]
+
+[Chorus 3:06]
 D           D/C#  D/B      A
 So help me if you can I've got to get
 D           D/C#          D/B        A

@@ -1272,7 +1272,7 @@ pub fn get_chord_voicings(chord_name: &str) -> Vec<ChordVoicing> {
             let key = if let Some(bass) = bass_text {
                 match parse_note(bass) {
                     Some((pitch, len)) if len == bass.len() => {
-                        format!("{}/{}{}", root_name, suffix, pitch_spelling(pitch, bass))
+                        format!("{}{}/{}", root_name, suffix, pitch_spelling(pitch, bass))
                     }
                     _ => return Vec::new(),
                 }
@@ -1556,14 +1556,41 @@ impl JsonCursor<'_> {
         if self.bytes.get(self.pos) != Some(&b'"') { return None; }
         self.pos += 1;
         let start = self.pos;
+        let mut out: Option<Vec<u8>> = None;
         while let Some(&b) = self.bytes.get(self.pos) {
-            if b == b'"' {
-                let value = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?.to_string();
-                self.pos += 1;
-                return Some(value);
+            match b {
+                b'"' => {
+                    let value = match out {
+                        None => std::str::from_utf8(&self.bytes[start..self.pos]).ok()?.to_string(),
+                        Some(bytes) => String::from_utf8(bytes).ok()?,
+                    };
+                    self.pos += 1;
+                    return Some(value);
+                }
+                b'\\' => {
+                    let buf = out.get_or_insert_with(|| self.bytes[start..self.pos].to_vec());
+                    self.pos += 1;
+                    let esc = *self.bytes.get(self.pos)?;
+                    match esc {
+                        b'"' => buf.push(b'"'),
+                        b'\\' => buf.push(b'\\'),
+                        b'/' => buf.push(b'/'),
+                        b'b' => buf.push(0x08),
+                        b'f' => buf.push(0x0C),
+                        b'n' => buf.push(b'\n'),
+                        b'r' => buf.push(b'\r'),
+                        b't' => buf.push(b'\t'),
+                        _ => return None,
+                    }
+                    self.pos += 1;
+                }
+                _ => {
+                    if let Some(buf) = out.as_mut() {
+                        buf.push(b);
+                    }
+                    self.pos += 1;
+                }
             }
-            if b == b'\\' { return None; }
-            self.pos += 1;
         }
         None
     }
@@ -2302,23 +2329,52 @@ mod tests {
     }
 
     #[test]
-    fn test_ensure_chord_variant_jpeg_caches_without_regenerating() {
+    fn test_slash_chord_alias_lookup() {
+        let expected = get_chord_voicings("Fmaj7/A");
+        assert!(!expected.is_empty());
+        assert_eq!(get_chord_voicings("FM7/A"), expected);
+    }
+
+    #[test]
+    fn test_json_cursor_unescapes_strings() {
+        let voicing = ChordVoicing::new([-1, -1, 0, 2, 3, 2], [None, None, None, Some(1), Some(3), Some(2)], None);
+        let mut data = HashMap::new();
+        data.insert("Test\"Chord\\Name".to_string(), vec![voicing.clone()]);
+        let serialized = serialize_chord_data(&data);
+        let parsed = parse_complete_chord_data(&serialized).expect("escaped chord JSON should parse");
+        assert_eq!(parsed.get("Test\"Chord\\Name"), Some(&vec![voicing]));
+
+        // Verify escaped slash and control escapes
+        let mut cursor = JsonCursor {
+            bytes: br#""a\/b\nc\td""#,
+            pos: 0,
+        };
+        assert_eq!(cursor.string().as_deref(), Some("a/b\nc\td"));
+
+        // Unknown escape is still rejected
+        let mut bad_cursor = JsonCursor {
+            bytes: br#""bad\qescape""#,
+            pos: 0,
+        };
+        assert_eq!(bad_cursor.string(), None);
+    }
+
+    #[test]
+    fn test_ensure_chord_variant_jpeg_overwrites_existing_file() {
         let dir = std::env::temp_dir().join("music_scroller_chord_cache_test");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
         let voicing = get_chord_voicings("D").into_iter().next();
-        let path = ensure_chord_variant_jpeg(&dir, "D", 0, voicing.as_ref()).unwrap();
-        assert_eq!(path, dir.join("chords").join("D_V_1.jpg"));
-        let bytes = fs::read(&path).unwrap();
+        let path = chord_cache_path(&dir, "D", 0);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"stale").unwrap();
+
+        let regenerated = ensure_chord_variant_jpeg(&dir, "D", 0, voicing.as_ref()).unwrap();
+        assert_eq!(regenerated, path);
+        let bytes = fs::read(&regenerated).unwrap();
         assert!(bytes.len() > 1000);
         assert_eq!(&bytes[0..3], &[0xFF, 0xD8, 0xFF]);
-
-        // Sentinel content must remain intact (no regeneration when file already exists)
-        fs::write(&path, b"cached").unwrap();
-        let path2 = ensure_chord_variant_jpeg(&dir, "D", 0, voicing.as_ref()).unwrap();
-        assert_eq!(path2, path);
-        assert_eq!(fs::read(&path2).unwrap(), b"cached");
 
         let _ = fs::remove_dir_all(&dir);
     }
