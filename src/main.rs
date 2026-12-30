@@ -190,6 +190,18 @@ frame.chord-hover-popup {
     border-radius: 4px;
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
 }
+
+dropdown.chord-editor-dropdown,
+dropdown.chord-editor-dropdown > button {
+    min-width: 0;
+    min-height: 28px;
+    padding: 2px 4px;
+    font-size: 13px;
+}
+
+dropdown.chord-editor-dropdown > button arrow {
+    margin-left: 2px;
+}
 ";
 
 fn main() -> glib::ExitCode {
@@ -1355,6 +1367,14 @@ fn build_ui(app: &Application) {
             && !modifier.contains(gdk::ModifierType::SUPER_MASK)
             && !modifier.contains(gdk::ModifierType::ALT_MASK)
             && !modifier.contains(gdk::ModifierType::SHIFT_MASK);
+        if ctrl_only && (keyval == gdk::Key::t || keyval == gdk::Key::T) {
+            let current = state_pause_key.borrow().audio.mp3_position().as_secs() as i32;
+            wid_pause_key.text_buffer.insert_at_cursor(&format!(
+                " {}",
+                format_seconds_to_time(current)
+            ));
+            return glib::Propagation::Stop;
+        }
         if ctrl_only && keyval == gdk::Key::space {
             pause_resume(&state_pause_key, &wid_pause_key, &upd_pause_key);
             return glib::Propagation::Stop;

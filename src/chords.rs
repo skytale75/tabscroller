@@ -23,6 +23,11 @@ pub const PREVIEW_CARD_WIDTH: f64 = 186.0;
 pub const PREVIEW_CARD_HEIGHT: f64 = 269.0;
 pub const EXPORT_CARD_WIDTH: i32 = 300;
 pub const EXPORT_CARD_HEIGHT: i32 = 434;
+/// Dimensions and horizontal grid metrics for the compact interactive chord editor fretboard.
+pub const EDITOR_DIAGRAM_WIDTH: i32 = 468;
+pub const EDITOR_DIAGRAM_HEIGHT: i32 = 264;
+pub const EDITOR_STRING_COL_WIDTH: i32 = 64;
+pub const EDITOR_GRID_SIDE_MARGIN: i32 = 42;
 const EXPORT_PADDING: i32 = 32;
 const EXPORT_GAP: i32 = 24;
 
@@ -1306,33 +1311,29 @@ pub fn normalize_chord_name(name: &str) -> String {
     trimmed.to_string()
 }
 
-/// Parses six frets and six finger values. Compact notation (e.g. `xx0232`) and
-/// separated values (e.g. `x x 12 10 9 8`) are both accepted.
-pub fn parse_chord_voicing(frets_text: &str, fingers_text: &str) -> Result<ChordVoicing, String> {
-    fn split_values(text: &str) -> Result<Vec<String>, String> {
-        let compact: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
-        if compact.len() == 6 && compact.iter().all(|c| c.is_ascii_digit() || *c == 'x' || *c == 'X') {
-            return Ok(compact.into_iter().map(|c| c.to_string()).collect());
-        }
-        let values: Vec<String> = text
-            .split(|c: char| c.is_whitespace() || c == ',' || c == '|')
-            .filter(|v| !v.is_empty())
-            .map(str::to_string)
-            .collect();
-        if values.len() == 6 {
-            Ok(values)
-        } else {
-            Err("Enter exactly six string values, from low E to high E.".to_string())
-        }
+fn split_chord_values(text: &str) -> Result<Vec<String>, String> {
+    let compact: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.len() == 6 && compact.iter().all(|c| c.is_ascii_digit() || *c == 'x' || *c == 'X') {
+        return Ok(compact.into_iter().map(|c| c.to_string()).collect());
     }
+    let values: Vec<String> = text
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '|')
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .collect();
+    if values.len() == 6 {
+        Ok(values)
+    } else {
+        Err("Enter exactly six string values, from low E to high E.".to_string())
+    }
+}
 
-    let fret_values = split_values(frets_text)?;
-    let finger_values = split_values(fingers_text)?;
+/// Parses six fret values only (`x` for muted or `0..=24`), from low E to high E.
+pub fn parse_frets_only(frets_text: &str) -> Result<[i8; 6], String> {
+    let fret_values = split_chord_values(frets_text)?;
     let mut frets = [-1i8; 6];
-    let mut fingers = [None; 6];
     for i in 0..6 {
         let fret_value = fret_values[i].trim();
-        let finger_value = finger_values[i].trim();
         frets[i] = if fret_value.eq_ignore_ascii_case("x") {
             -1
         } else {
@@ -1344,6 +1345,18 @@ pub fn parse_chord_voicing(frets_text: &str, fingers_text: &str) -> Result<Chord
             }
             fret
         };
+    }
+    Ok(frets)
+}
+
+/// Parses six frets and six finger values. Compact notation (e.g. `xx0232`) and
+/// separated values (e.g. `x x 12 10 9 8`) are both accepted.
+pub fn parse_chord_voicing(frets_text: &str, fingers_text: &str) -> Result<ChordVoicing, String> {
+    let frets = parse_frets_only(frets_text)?;
+    let finger_values = split_chord_values(fingers_text)?;
+    let mut fingers = [None; 6];
+    for i in 0..6 {
+        let finger_value = finger_values[i].trim();
         let finger = if finger_value.eq_ignore_ascii_case("x") {
             0
         } else {
@@ -1499,6 +1512,53 @@ pub fn update_user_chord_voicing(
     write_user_chord_data(&updated_data)?;
     *user_data = updated_data;
     Ok((new_name, removed_original))
+}
+
+fn apply_user_chord_delete(
+    updated_data: &mut HashMap<String, Vec<ChordVoicing>>,
+    chord_name: &str,
+    variant_index: Option<usize>,
+) -> Result<bool, String> {
+    match variant_index {
+        None => {
+            if updated_data.remove(chord_name).is_none() {
+                return Err(format!("Custom chord '{}' was not found.", chord_name));
+            }
+            Ok(true)
+        }
+        Some(idx) => {
+            let Some(voicings) = updated_data.get_mut(chord_name) else {
+                return Err(format!("Custom chord '{}' was not found.", chord_name));
+            };
+            if idx >= voicings.len() {
+                return Err(format!(
+                    "Variant {} no longer exists for '{}'.",
+                    idx + 1,
+                    chord_name
+                ));
+            }
+            voicings.remove(idx);
+            let removed_all = voicings.is_empty();
+            if removed_all {
+                updated_data.remove(chord_name);
+            }
+            Ok(removed_all)
+        }
+    }
+}
+
+/// Deletes a user-added chord completely, or only a single variant when `variant_index` is `Some`.
+/// Returns `true` when the entire chord entry was removed from `user_chords.json`.
+pub fn delete_user_chord(name: &str, variant_index: Option<usize>) -> Result<bool, String> {
+    let name = normalize_chord_name(name);
+    let mut user_data = user_chord_data()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut updated_data = user_data.clone();
+    let removed_all = apply_user_chord_delete(&mut updated_data, &name, variant_index)?;
+    write_user_chord_data(&updated_data)?;
+    *user_data = updated_data;
+    Ok(removed_all)
 }
 
 /// Adds a voicing to a chord, or replaces its saved voicings when requested.
@@ -2028,6 +2088,126 @@ pub fn draw_chord_card(
     let _ = cr.restore();
 }
 
+/// Draws a compact fretboard-only preview for the interactive chord editor dialog.
+/// Strings are centered inside six equal columns of `EDITOR_STRING_COL_WIDTH` starting at
+/// `EDITOR_GRID_SIDE_MARGIN` so dropdown widgets above and below line up with each string.
+pub fn draw_chord_editor_fretboard(
+    cr: &cairo::Context,
+    voicing: &ChordVoicing,
+    width: f64,
+    height: f64,
+) {
+    let model_w = EDITOR_DIAGRAM_WIDTH as f64;
+    let model_h = EDITOR_DIAGRAM_HEIGHT as f64;
+    let _ = cr.save();
+    cr.scale(width / model_w, height / model_h);
+
+    // Card background
+    cr.set_source_rgb(1.0, 1.0, 1.0);
+    cr.rectangle(0.0, 0.0, model_w, model_h);
+    let _ = cr.fill();
+
+    // Outer thin border
+    cr.set_source_rgb(0.08, 0.11, 0.16);
+    cr.set_line_width(1.5);
+    cr.rectangle(0.75, 0.75, model_w - 1.5, model_h - 1.5);
+    let _ = cr.stroke();
+
+    let string_gap = EDITOR_STRING_COL_WIDTH as f64;
+    let grid_left = EDITOR_GRID_SIDE_MARGIN as f64 + string_gap / 2.0;
+    let grid_right = grid_left + 5.0 * string_gap;
+    let grid_top = 22.0;
+    let grid_bottom = model_h - 22.0;
+    let fret_gap = (grid_bottom - grid_top) / FRET_ROWS as f64;
+    let base_fret = voicing.base_fret();
+
+    // Vertical string lines (low E on left -> high E on right)
+    cr.set_source_rgb(0.09, 0.13, 0.20);
+    cr.set_line_width(2.0);
+    for s in 0..6 {
+        let x = grid_left + s as f64 * string_gap;
+        cr.move_to(x, grid_top);
+        cr.line_to(x, grid_bottom);
+        let _ = cr.stroke();
+    }
+
+    // Horizontal fret lines
+    for f in 0..=FRET_ROWS {
+        let y = grid_top + f as f64 * fret_gap;
+        if f == 0 && base_fret == 1 {
+            cr.set_line_width(5.5);
+            cr.move_to(grid_left - 1.0, y);
+            cr.line_to(grid_right + 1.0, y);
+            let _ = cr.stroke();
+        } else {
+            cr.set_line_width(2.0);
+            cr.move_to(grid_left, y);
+            cr.line_to(grid_right, y);
+            let _ = cr.stroke();
+        }
+    }
+
+    // Fret position label when shifted above the 1st fret (e.g. "3fr")
+    if base_fret > 1 {
+        cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+        cr.set_font_size(17.0);
+        cr.set_source_rgb(0.09, 0.13, 0.20);
+        let label = format!("{}fr", base_fret);
+        draw_centered_text(cr, &label, grid_left / 2.0, grid_top + fret_gap * 0.5);
+    }
+
+    let dot_r = 16.5;
+    if let Some(barre) = voicing.barre {
+        let rel = barre.fret as i32 - base_fret as i32 + 1;
+        if (1..=FRET_ROWS as i32).contains(&rel) {
+            let cy = grid_top + (rel as f64 - 0.5) * fret_gap;
+            let x1 = grid_left + barre.from_string as f64 * string_gap - dot_r;
+            let x2 = grid_left + barre.to_string as f64 * string_gap + dot_r;
+            cr.set_source_rgb(0.0, 0.0, 0.0);
+            draw_rounded_rect(cr, x1, cy - dot_r * 0.85, x2 - x1, dot_r * 1.7, dot_r * 0.85);
+            let _ = cr.fill();
+
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+            cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+            cr.set_font_size(17.0);
+            let bx = grid_left + barre.from_string as f64 * string_gap;
+            draw_centered_text(cr, &barre.finger.to_string(), bx, cy);
+        }
+    }
+
+    // Finger dots with optional finger numbers
+    cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+    cr.set_font_size(17.0);
+    for s in 0..6 {
+        let fret = voicing.frets[s];
+        if fret <= 0 {
+            continue;
+        }
+        if let Some(barre) = voicing.barre {
+            if fret == barre.fret as i8 && s >= barre.from_string && s <= barre.to_string {
+                continue;
+            }
+        }
+        let rel = fret as i32 - base_fret as i32 + 1;
+        if !(1..=FRET_ROWS as i32).contains(&rel) {
+            continue;
+        }
+        let cx = grid_left + s as f64 * string_gap;
+        let cy = grid_top + (rel as f64 - 0.5) * fret_gap;
+
+        cr.set_source_rgb(0.0, 0.0, 0.0);
+        cr.arc(cx, cy, dot_r, 0.0, 2.0 * PI);
+        let _ = cr.fill();
+
+        if let Some(finger) = voicing.fingers[s] {
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+            draw_centered_text(cr, &finger.to_string(), cx, cy);
+        }
+    }
+
+    let _ = cr.restore();
+}
+
 fn save_surface_to_jpeg(
     surface: &mut cairo::ImageSurface,
     img_w: i32,
@@ -2494,6 +2674,33 @@ mod tests {
     }
 
     #[test]
+    fn test_apply_user_chord_delete() {
+        let v1 = ChordVoicing::new([-1, -1, 0, 2, 3, 2], [None, None, None, Some(1), Some(3), Some(2)], None);
+        let v2 = ChordVoicing::new([0, 3, 2, 0, 1, 0], [None, Some(3), Some(2), None, Some(1), None], None);
+
+        let mut data = HashMap::new();
+        data.insert("Custom1".to_string(), vec![v1.clone(), v2.clone()]);
+        data.insert("Custom2".to_string(), vec![v1.clone()]);
+
+        // Delete one variant leaves the remaining variant
+        assert!(!apply_user_chord_delete(&mut data, "Custom1", Some(0)).unwrap());
+        assert_eq!(data["Custom1"], vec![v2]);
+
+        // Deleting the last remaining variant removes the chord key
+        assert!(apply_user_chord_delete(&mut data, "Custom1", Some(0)).unwrap());
+        assert!(!data.contains_key("Custom1"));
+
+        // Deleting the entire chord removes it immediately
+        assert!(apply_user_chord_delete(&mut data, "Custom2", None).unwrap());
+        assert!(!data.contains_key("Custom2"));
+
+        // Deleting missing chord or out-of-range variant errors
+        assert!(apply_user_chord_delete(&mut data, "Missing", None).is_err());
+        data.insert("Custom3".to_string(), vec![v1]);
+        assert!(apply_user_chord_delete(&mut data, "Custom3", Some(2)).is_err());
+    }
+
+    #[test]
     fn test_slash_chord_alias_lookup() {
         let expected = get_chord_voicings("Fmaj7/A");
         assert!(!expected.is_empty());
@@ -2581,5 +2788,39 @@ mod tests {
         assert_eq!(xl, 8);
         let (xr, _) = compute_hover_popup_position(990.0, 100.0, 1000.0, 700.0, 186.0, 269.0);
         assert_eq!(xr, 806);
+    }
+
+    #[test]
+    fn test_parse_frets_only() {
+        assert_eq!(parse_frets_only("xx0232").unwrap(), [-1, -1, 0, 2, 3, 2]);
+        assert_eq!(
+            parse_frets_only("x x 12 10 9 8").unwrap(),
+            [-1, -1, 12, 10, 9, 8]
+        );
+        assert_eq!(parse_frets_only("0,2,2,1,0,0").unwrap(), [0, 2, 2, 1, 0, 0]);
+        assert!(parse_frets_only("xx023").is_err());
+        assert!(parse_frets_only("x x 25 0 0 0").is_err());
+    }
+
+    #[test]
+    fn test_draw_chord_editor_fretboard_renders() {
+        let surface = cairo::ImageSurface::create(
+            cairo::Format::ARgb32,
+            EDITOR_DIAGRAM_WIDTH,
+            EDITOR_DIAGRAM_HEIGHT,
+        )
+        .unwrap();
+        let cr = cairo::Context::new(&surface).unwrap();
+        let voicing = ChordVoicing::new(
+            [-1, -1, 0, 2, 3, 2],
+            [None, None, None, Some(1), Some(3), Some(2)],
+            None,
+        );
+        draw_chord_editor_fretboard(
+            &cr,
+            &voicing,
+            EDITOR_DIAGRAM_WIDTH as f64,
+            EDITOR_DIAGRAM_HEIGHT as f64,
+        );
     }
 }

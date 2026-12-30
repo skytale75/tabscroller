@@ -1,8 +1,10 @@
 use crate::chords::{
-    chord_export_path, draw_chord_card, ensure_chord_variant_jpeg, export_chords_jpeg,
-    format_voicing_inputs, get_chord_voicings, is_user_chord, load_chord_variants,
-    parse_chord_voicing, save_chord_variants, save_user_chord, update_user_chord_voicing,
-    user_chord_names, ChordVoicing, GRID_COLUMNS, PREVIEW_CARD_HEIGHT, PREVIEW_CARD_WIDTH,
+    chord_export_path, delete_user_chord, draw_chord_card, draw_chord_editor_fretboard,
+    ensure_chord_variant_jpeg, export_chords_jpeg, format_voicing_inputs, get_chord_voicings,
+    is_user_chord, load_chord_variants, parse_chord_voicing, parse_frets_only,
+    save_chord_variants, save_user_chord, update_user_chord_voicing, user_chord_names,
+    ChordVoicing, EDITOR_DIAGRAM_HEIGHT, EDITOR_DIAGRAM_WIDTH, EDITOR_GRID_SIDE_MARGIN,
+    EDITOR_STRING_COL_WIDTH, GRID_COLUMNS, PREVIEW_CARD_HEIGHT, PREVIEW_CARD_WIDTH,
 };
 use crate::parser::extract_unique_chords;
 
@@ -11,7 +13,7 @@ use gtk4::gio;
 use gtk4::pango::EllipsizeMode;
 use gtk4::prelude::*;
 use gtk4::{
-    AlertDialog, Align, ApplicationWindow, Box as GtkBox, Button, DrawingArea, Entry,
+    AlertDialog, Align, ApplicationWindow, Box as GtkBox, Button, DrawingArea, DropDown, Entry,
     GestureClick, Grid, Label, Orientation, Popover, PositionType, ScrolledWindow, Separator,
     Window,
 };
@@ -317,7 +319,14 @@ impl ChordsWindow {
                     .has_frame(false)
                     .halign(Align::Fill)
                     .build();
+                let delete_item = Button::builder()
+                    .label("Delete Chord")
+                    .has_frame(false)
+                    .halign(Align::Fill)
+                    .build();
+                delete_item.add_css_class("destructive-action");
                 menu_box.append(&edit_item);
+                menu_box.append(&delete_item);
 
                 let menu_popover = Popover::builder()
                     .child(&menu_box)
@@ -359,6 +368,71 @@ impl ChordsWindow {
                             voicing,
                         }));
                     }
+                });
+
+                let cw_delete = Rc::clone(self);
+                let delete_name = chord_name.clone();
+                let delete_voicings = Rc::clone(&voicings_rc);
+                let delete_idx = Rc::clone(&selected_idx);
+                let popover_for_delete = menu_popover.clone();
+                delete_item.connect_clicked(move |_| {
+                    popover_for_delete.popdown();
+                    let variant_index = delete_idx.get();
+                    let total = delete_voicings.len();
+                    let confirm = if total > 1 {
+                        AlertDialog::builder()
+                            .modal(true)
+                            .message(format!("Delete {}?", delete_name))
+                            .detail(format!(
+                                "Delete only variant {}/{}, or delete all saved voicings for {}?",
+                                variant_index + 1,
+                                total,
+                                delete_name
+                            ))
+                            .buttons(["Cancel", "Delete Variant", "Delete All"])
+                            .cancel_button(0)
+                            .default_button(0)
+                            .build()
+                    } else {
+                        AlertDialog::builder()
+                            .modal(true)
+                            .message(format!("Delete {}?", delete_name))
+                            .detail(format!(
+                                "Are you sure you want to delete the user-added chord '{}'?",
+                                delete_name
+                            ))
+                            .buttons(["Cancel", "Delete"])
+                            .cancel_button(0)
+                            .default_button(0)
+                            .build()
+                    };
+
+                    let cw_after = Rc::clone(&cw_delete);
+                    let name_after = delete_name.clone();
+                    confirm.choose(
+                        Some(&cw_delete.window),
+                        gio::Cancellable::NONE,
+                        move |result| {
+                            let target = match (total > 1, result) {
+                                (false, Ok(1)) => None,
+                                (true, Ok(1)) => Some(variant_index),
+                                (true, Ok(2)) => None,
+                                _ => return,
+                            };
+                            match delete_user_chord(&name_after, target) {
+                                Ok(_removed_all) => {
+                                    cw_after.state.borrow_mut().remove_selection(&name_after);
+                                    let (text, path) = (cw_after.get_song_snapshot)();
+                                    cw_after.refresh(&text, path);
+                                }
+                                Err(err) => {
+                                    cw_after
+                                        .status_label
+                                        .set_text(&format!("Delete failed: {}", err));
+                                }
+                            }
+                        },
+                    );
                 });
             }
             card_box.append(&drawing_area);
@@ -477,8 +551,8 @@ impl ChordsWindow {
             .title(if is_editing { "Edit Chord" } else { "Add Chord" })
             .transient_for(&self.window)
             .modal(true)
-            .default_width(420)
-            .resizable(false)
+            .default_width(EDITOR_DIAGRAM_WIDTH + 36)
+            .resizable(true)
             .build();
         let form = GtkBox::new(Orientation::Vertical, 8);
         form.set_margin_start(18);
@@ -513,6 +587,11 @@ impl ChordsWindow {
         form.append(&fingers_label);
         form.append(&fingers_entry);
 
+        let initial_voicing = editing
+            .as_ref()
+            .map(|e| e.voicing.clone())
+            .unwrap_or_else(|| ChordVoicing::new([-1; 6], [None; 6], None));
+
         if let Some(ref edit) = editing {
             let (frets_text, fingers_text) = format_voicing_inputs(&edit.voicing);
             name_entry.set_text(&edit.original_name);
@@ -525,11 +604,289 @@ impl ChordsWindow {
         help.set_halign(Align::Start);
         form.append(&help);
 
+        // Graphical chord creator aligned over/under the 6 strings
+        let editor_sep = Separator::new(Orientation::Horizontal);
+        editor_sep.set_margin_top(4);
+        editor_sep.set_margin_bottom(2);
+        form.append(&editor_sep);
+
+        let editor_label = Label::new(Some("Graphical Editor (low E to high E)"));
+        editor_label.set_halign(Align::Start);
+        form.append(&editor_label);
+
+        let editor_box = GtkBox::new(Orientation::Vertical, 4);
+        editor_box.set_halign(Align::Center);
+        editor_box.set_width_request(EDITOR_DIAGRAM_WIDTH);
+
+        let row_width = EDITOR_STRING_COL_WIDTH * 6;
+        let string_names = ["E", "A", "D", "G", "B", "e"];
+        let strings_row = Grid::new();
+        strings_row.set_column_homogeneous(true);
+        strings_row.set_margin_start(EDITOR_GRID_SIDE_MARGIN);
+        strings_row.set_margin_end(EDITOR_GRID_SIDE_MARGIN);
+        strings_row.set_width_request(row_width);
+        for (i, label_text) in string_names.iter().enumerate() {
+            let lbl = Label::new(Some(label_text));
+            lbl.set_halign(Align::Center);
+            lbl.set_width_request(EDITOR_STRING_COL_WIDTH);
+            strings_row.attach(&lbl, i as i32, 0, 1, 1);
+        }
+        editor_box.append(&strings_row);
+
+        let fret_options: Vec<String> = std::iter::once("x".to_string())
+            .chain((0..=24).map(|f| f.to_string()))
+            .collect();
+        let fret_option_refs: Vec<&str> = fret_options.iter().map(String::as_str).collect();
+        let finger_options = ["x", "0", "1", "2", "3", "4"];
+
+        let fret_to_dropdown_idx = |fret: i8| -> u32 {
+            if fret < 0 {
+                0
+            } else {
+                (fret.clamp(0, 24) as u32) + 1
+            }
+        };
+        let dropdown_idx_to_fret = |idx: u32| -> i8 {
+            if idx == 0 {
+                -1
+            } else {
+                (idx as i8 - 1).clamp(0, 24)
+            }
+        };
+        let finger_to_dropdown_idx = |fret: i8, finger: Option<u8>| -> u32 {
+            if fret < 0 {
+                0
+            } else if fret == 0 {
+                1
+            } else {
+                finger.filter(|&fg| (1..=4).contains(&fg)).map(|fg| fg as u32 + 1).unwrap_or(1)
+            }
+        };
+        let dropdown_idx_to_finger = |idx: u32| -> Option<u8> {
+            match idx {
+                2..=5 => Some((idx - 1) as u8),
+                _ => None,
+            }
+        };
+
+        let frets_row = Grid::new();
+        frets_row.set_column_homogeneous(true);
+        frets_row.set_margin_start(EDITOR_GRID_SIDE_MARGIN);
+        frets_row.set_margin_end(EDITOR_GRID_SIDE_MARGIN);
+        frets_row.set_width_request(row_width);
+
+        let fingers_row = Grid::new();
+        fingers_row.set_column_homogeneous(true);
+        fingers_row.set_margin_start(EDITOR_GRID_SIDE_MARGIN);
+        fingers_row.set_margin_end(EDITOR_GRID_SIDE_MARGIN);
+        fingers_row.set_width_request(row_width);
+
+        let mut fret_dropdowns = Vec::with_capacity(6);
+        let mut finger_dropdowns = Vec::with_capacity(6);
+        for s in 0..6 {
+            let fret_dd = DropDown::from_strings(&fret_option_refs);
+            fret_dd.add_css_class("chord-editor-dropdown");
+            fret_dd.set_halign(Align::Fill);
+            fret_dd.set_hexpand(true);
+            fret_dd.set_selected(fret_to_dropdown_idx(initial_voicing.frets[s]));
+            fret_dd.set_tooltip_text(Some("Fret (x = muted, 0 = open, 1-24)"));
+            frets_row.attach(&fret_dd, s as i32, 0, 1, 1);
+            fret_dropdowns.push(fret_dd);
+
+            let finger_dd = DropDown::from_strings(&finger_options);
+            finger_dd.add_css_class("chord-editor-dropdown");
+            finger_dd.set_halign(Align::Fill);
+            finger_dd.set_hexpand(true);
+            finger_dd.set_selected(finger_to_dropdown_idx(
+                initial_voicing.frets[s],
+                initial_voicing.fingers[s],
+            ));
+            finger_dd.set_sensitive(initial_voicing.frets[s] > 0);
+            finger_dd.set_tooltip_text(Some("Finger (1-4 for fretted strings)"));
+            fingers_row.attach(&finger_dd, s as i32, 0, 1, 1);
+            finger_dropdowns.push(finger_dd);
+        }
+
+        let preview_area = DrawingArea::builder()
+            .content_width(EDITOR_DIAGRAM_WIDTH)
+            .content_height(EDITOR_DIAGRAM_HEIGHT)
+            .halign(Align::Center)
+            .build();
+
+        let voicing_state = Rc::new(RefCell::new(initial_voicing));
+        let draw_voicing = Rc::clone(&voicing_state);
+        preview_area.set_draw_func(move |_area, cr, width, height| {
+            let current = draw_voicing.borrow();
+            draw_chord_editor_fretboard(cr, &current, width as f64, height as f64);
+        });
+
+        editor_box.append(&frets_row);
+        editor_box.append(&preview_area);
+        editor_box.append(&fingers_row);
+        form.append(&editor_box);
+
+        let span_warning_label = Label::new(Some(
+            "Note: Frets span more than 5 frets, so some notes fall outside the preview window.",
+        ));
+        span_warning_label.set_wrap(true);
+        span_warning_label.set_halign(Align::Start);
+        span_warning_label.set_visible(false);
+        form.append(&span_warning_label);
+
         let error_label = Label::new(Some(""));
         error_label.set_halign(Align::Start);
         error_label.add_css_class("error");
         error_label.set_visible(false);
         form.append(&error_label);
+
+        let update_span_warning = {
+            let span_lbl = span_warning_label.clone();
+            move |v: &ChordVoicing| {
+                let min_f = v.min_fretted_fret();
+                let max_f = v.max_fretted_fret();
+                span_lbl.set_visible(min_f > 0 && max_f.saturating_sub(min_f) >= 5);
+            }
+        };
+        update_span_warning(&voicing_state.borrow());
+
+        let syncing = Rc::new(Cell::new(false));
+        let fret_dds_rc = Rc::new(fret_dropdowns);
+        let finger_dds_rc = Rc::new(finger_dropdowns);
+
+        let write_entries_from_voicing = {
+            let syncing_c = Rc::clone(&syncing);
+            let frets_entry_c = frets_entry.clone();
+            let fingers_entry_c = fingers_entry.clone();
+            let error_c = error_label.clone();
+            let update_warn = update_span_warning.clone();
+            let preview_c = preview_area.clone();
+            move |v: &ChordVoicing| {
+                let (frets_text, fingers_text) = format_voicing_inputs(v);
+                syncing_c.set(true);
+                frets_entry_c.set_text(&frets_text);
+                fingers_entry_c.set_text(&fingers_text);
+                syncing_c.set(false);
+                if (0..6).all(|i| v.frets[i] <= 0 || v.fingers[i].is_some()) {
+                    error_c.set_visible(false);
+                }
+                update_warn(v);
+                preview_c.queue_draw();
+            }
+        };
+
+        // Dropdown -> voicing + text entries
+        for s in 0..6 {
+            let fret_dd = fret_dds_rc[s].clone();
+            let finger_dd = finger_dds_rc[s].clone();
+            let syncing_c = Rc::clone(&syncing);
+            let state_c = Rc::clone(&voicing_state);
+            let write_c = write_entries_from_voicing.clone();
+            fret_dd.connect_selected_notify(move |dd| {
+                if syncing_c.get() {
+                    return;
+                }
+                let new_fret = dropdown_idx_to_fret(dd.selected());
+                let snapshot = {
+                    let mut v = state_c.borrow_mut();
+                    v.frets[s] = new_fret;
+                    if new_fret <= 0 {
+                        v.fingers[s] = None;
+                    } else if v.fingers[s].is_none() {
+                        v.fingers[s] = Some(1);
+                    }
+                    v.clone()
+                };
+                syncing_c.set(true);
+                finger_dd.set_sensitive(new_fret > 0);
+                finger_dd.set_selected(finger_to_dropdown_idx(new_fret, snapshot.fingers[s]));
+                syncing_c.set(false);
+                write_c(&snapshot);
+            });
+
+            let finger_dd = finger_dds_rc[s].clone();
+            let syncing_c = Rc::clone(&syncing);
+            let state_c = Rc::clone(&voicing_state);
+            let write_c = write_entries_from_voicing.clone();
+            finger_dd.connect_selected_notify(move |dd| {
+                if syncing_c.get() {
+                    return;
+                }
+                let snapshot = {
+                    let mut v = state_c.borrow_mut();
+                    if v.frets[s] > 0 {
+                        v.fingers[s] = dropdown_idx_to_finger(dd.selected());
+                    } else {
+                        v.fingers[s] = None;
+                    }
+                    v.clone()
+                };
+                write_c(&snapshot);
+            });
+        }
+
+        // Text entries (typing or copy-paste) -> dropdowns + preview
+        let sync_from_entries = {
+            let syncing_c = Rc::clone(&syncing);
+            let state_c = Rc::clone(&voicing_state);
+            let frets_entry_c = frets_entry.clone();
+            let fingers_entry_c = fingers_entry.clone();
+            let fret_dds_c = Rc::clone(&fret_dds_rc);
+            let finger_dds_c = Rc::clone(&finger_dds_rc);
+            let error_c = error_label.clone();
+            let update_warn = update_span_warning.clone();
+            let preview_c = preview_area.clone();
+            move || {
+                if syncing_c.get() {
+                    return;
+                }
+                let frets_text = frets_entry_c.text();
+                let fingers_text = fingers_entry_c.text();
+                if let Ok(parsed) = parse_chord_voicing(&frets_text, &fingers_text) {
+                    *state_c.borrow_mut() = parsed.clone();
+                    syncing_c.set(true);
+                    for s in 0..6 {
+                        fret_dds_c[s].set_selected(fret_to_dropdown_idx(parsed.frets[s]));
+                        finger_dds_c[s].set_sensitive(parsed.frets[s] > 0);
+                        finger_dds_c[s].set_selected(finger_to_dropdown_idx(
+                            parsed.frets[s],
+                            parsed.fingers[s],
+                        ));
+                    }
+                    syncing_c.set(false);
+                    error_c.set_visible(false);
+                    update_warn(&parsed);
+                    preview_c.queue_draw();
+                } else if let Ok(frets) = parse_frets_only(&frets_text) {
+                    let snapshot = {
+                        let mut v = state_c.borrow_mut();
+                        for s in 0..6 {
+                            v.frets[s] = frets[s];
+                            if frets[s] <= 0 {
+                                v.fingers[s] = None;
+                            }
+                        }
+                        v.clone()
+                    };
+                    syncing_c.set(true);
+                    for s in 0..6 {
+                        fret_dds_c[s].set_selected(fret_to_dropdown_idx(snapshot.frets[s]));
+                        finger_dds_c[s].set_sensitive(snapshot.frets[s] > 0);
+                        finger_dds_c[s].set_selected(finger_to_dropdown_idx(
+                            snapshot.frets[s],
+                            snapshot.fingers[s],
+                        ));
+                    }
+                    syncing_c.set(false);
+                    update_warn(&snapshot);
+                    preview_c.queue_draw();
+                }
+            }
+        };
+
+        let sync_frets = sync_from_entries.clone();
+        frets_entry.connect_changed(move |_| sync_frets());
+        let sync_fingers = sync_from_entries.clone();
+        fingers_entry.connect_changed(move |_| sync_fingers());
 
         let buttons = GtkBox::new(Orientation::Horizontal, 8);
         buttons.set_halign(Align::End);
