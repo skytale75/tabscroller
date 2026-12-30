@@ -10,9 +10,10 @@ use chords::{
     resolve_chord_variant, PREVIEW_CARD_HEIGHT, PREVIEW_CARD_WIDTH,
 };
 use formatting::{
-    default_config_path, load_chord_color, load_formatting_sidecar, load_metronome_volume,
-    normalize_ranges, rgba_channels_to_hex, save_chord_color, save_formatting_sidecar,
-    save_metronome_volume, FormatKind, FormatRange,
+    default_config_path, load_chord_color, load_formatting_sidecar, load_metronome_offset,
+    load_metronome_volume, normalize_ranges, rgba_channels_to_hex, save_chord_color,
+    save_formatting_sidecar, save_metronome_offset, save_metronome_volume, FormatKind,
+    FormatRange,
 };
 use parser::{
     chord_at_line_column, find_chord_line_byte_ranges, format_seconds_to_time, parse_loop_bounds,
@@ -31,7 +32,7 @@ use gtk4::{
     ColorDialogButton, ContentFit, CssProvider, DropDown, Entry, EventControllerKey,
     EventControllerMotion, FileDialog, FileFilter, Frame, GestureClick, HeaderBar, Label,
     MenuButton, Orientation, Overlay, Picture, Popover, PositionType, PropagationPhase, Scale,
-    ScrolledWindow, Separator, TextBuffer, TextIter, TextTag, TextView, TextWindowType,
+    ScrolledWindow, Separator, SpinButton, TextBuffer, TextIter, TextTag, TextView, TextWindowType,
     ToggleButton, WrapMode,
 };
 use regex::Regex;
@@ -76,6 +77,7 @@ pub struct Widgets {
     pub warmup_entry: Entry,
     pub metronome_check: CheckButton,
     pub bpm_entry: Entry,
+    pub metronome_offset_spin: SpinButton,
     pub time_entry: Entry,
     pub total_time_entry: Entry,
     pub time_slider: Scale,
@@ -344,6 +346,18 @@ fn build_ui(app: &Application) {
         .xalign(0.5)
         .build();
     toolbar_box.append(&bpm_entry);
+
+    let initial_metronome_offset = load_metronome_offset(&default_config_path());
+    let metronome_offset_label = Label::new(Some("Offset (0.1 beat):"));
+    toolbar_box.append(&metronome_offset_label);
+    let metronome_offset_spin = SpinButton::with_range(-5.0, 5.0, 1.0);
+    metronome_offset_spin.set_value(initial_metronome_offset as f64);
+    metronome_offset_spin.set_numeric(true);
+    metronome_offset_spin.set_width_chars(3);
+    metronome_offset_spin.set_tooltip_text(Some(
+        "Shift metronome ticks by tenths of a beat; positive delays, negative advances",
+    ));
+    toolbar_box.append(&metronome_offset_spin);
 
     let initial_metronome_volume = load_metronome_volume(&default_config_path());
     let initial_vol_percent = (initial_metronome_volume * 100.0).round();
@@ -720,6 +734,7 @@ fn build_ui(app: &Application) {
         warmup_entry: warmup_entry.clone(),
         metronome_check: metronome_check.clone(),
         bpm_entry: bpm_entry.clone(),
+        metronome_offset_spin: metronome_offset_spin.clone(),
         time_entry: time_entry.clone(),
         total_time_entry: total_time_entry.clone(),
         time_slider: time_slider.clone(),
@@ -883,6 +898,22 @@ fn build_ui(app: &Application) {
             println!("Metronome enabled.");
         } else {
             println!("Metronome disabled.");
+        }
+    });
+
+    let state_offset = state.clone();
+    let wid_offset = widgets.clone();
+    metronome_offset_spin.connect_value_changed(move |_| {
+        let offset = wid_offset.metronome_offset_spin.value_as_int();
+        if let Err(e) = save_metronome_offset(&default_config_path(), offset) {
+            eprintln!("Error saving metronome offset config: {}", e);
+        }
+        let should_reschedule = {
+            let state = state_offset.borrow();
+            state.is_running && !state.is_paused && state.metronome_source.is_some()
+        };
+        if should_reschedule {
+            schedule_main_metronome(&state_offset, &wid_offset);
         }
     });
 
@@ -1726,13 +1757,13 @@ fn start_metronome_and_scrolling(
                 state.warmup_remaining = 0;
                 state.warmup_source = None;
                 drop(state);
-                start_main_process(&state_w, &wid_w, &upd_w, beat_interval);
+                start_main_process(&state_w, &wid_w, &upd_w);
                 glib::ControlFlow::Break
             }
         });
         state_rc.borrow_mut().warmup_source = Some(warmup_source);
     } else {
-        start_main_process(state_rc, widgets, is_updating_slider, beat_interval);
+        start_main_process(state_rc, widgets, is_updating_slider);
     }
 }
 
@@ -1740,7 +1771,6 @@ fn start_main_process(
     state_rc: &Rc<RefCell<AppState>>,
     widgets: &Widgets,
     is_updating_slider: &Rc<Cell<bool>>,
-    beat_interval: Duration,
 ) {
     {
         let mut state = state_rc.borrow_mut();
@@ -1752,17 +1782,9 @@ fn start_main_process(
             state.audio.play_mp3();
         }
 
-        let state_met = state_rc.clone();
-        let wid_met = widgets.clone();
-        let met_source = glib::timeout_add_local(beat_interval, move || {
-            let state = state_met.borrow();
-            if wid_met.metronome_check.is_active() {
-                state.audio.play_tick();
-            }
-            glib::ControlFlow::Continue
-        });
-        state.metronome_source = Some(met_source);
     }
+
+    schedule_main_metronome(state_rc, widgets);
 
     // Run first 1-sec tick
     update_timer(state_rc, widgets, is_updating_slider);
@@ -1785,6 +1807,44 @@ fn current_bpm_interval(widgets: &Widgets) -> Duration {
         .unwrap_or(120)
         .max(1);
     Duration::from_millis((60000.0 / bpm as f64).round() as u64)
+}
+
+fn first_metronome_interval(widgets: &Widgets, beat_interval: Duration) -> Duration {
+    let subdivisions = widgets.metronome_offset_spin.value_as_int() as i64;
+    let beat_ms = beat_interval.as_millis() as i64;
+    let offset_ms = beat_ms * subdivisions / 10;
+    Duration::from_millis((beat_ms + offset_ms).max(1) as u64)
+}
+
+fn schedule_main_metronome(state_rc: &Rc<RefCell<AppState>>, widgets: &Widgets) {
+    let beat_interval = current_bpm_interval(widgets);
+    let first_interval = first_metronome_interval(widgets, beat_interval);
+    if let Some(source) = state_rc.borrow_mut().metronome_source.take() {
+        source.remove();
+    }
+
+    let state_first = state_rc.clone();
+    let wid_first = widgets.clone();
+    let first_source = glib::timeout_add_local_once(first_interval, move || {
+        {
+            let state = state_first.borrow();
+            if wid_first.metronome_check.is_active() {
+                state.audio.play_tick();
+            }
+        }
+
+        let state_repeat = state_first.clone();
+        let wid_repeat = wid_first.clone();
+        let repeating_source = glib::timeout_add_local(beat_interval, move || {
+            let state = state_repeat.borrow();
+            if wid_repeat.metronome_check.is_active() {
+                state.audio.play_tick();
+            }
+            glib::ControlFlow::Continue
+        });
+        state_first.borrow_mut().metronome_source = Some(repeating_source);
+    });
+    state_rc.borrow_mut().metronome_source = Some(first_source);
 }
 
 fn parse_loop_break_ticks(widgets: &Widgets) -> u32 {
@@ -1844,7 +1904,6 @@ fn restart_main_timers(
     widgets: &Widgets,
     is_updating_slider: &Rc<Cell<bool>>,
 ) {
-    let beat_interval = current_bpm_interval(widgets);
     let mut state = state_rc.borrow_mut();
 
     if let Some(id) = state.metronome_source.take() {
@@ -1854,16 +1913,8 @@ fn restart_main_timers(
         id.remove();
     }
 
-    let state_met = state_rc.clone();
-    let wid_met = widgets.clone();
-    let met_source = glib::timeout_add_local(beat_interval, move || {
-        let state = state_met.borrow();
-        if wid_met.metronome_check.is_active() {
-            state.audio.play_tick();
-        }
-        glib::ControlFlow::Continue
-    });
-    state.metronome_source = Some(met_source);
+    drop(state);
+    schedule_main_metronome(state_rc, widgets);
 
     let state_timer = state_rc.clone();
     let wid_timer = widgets.clone();
@@ -1871,7 +1922,7 @@ fn restart_main_timers(
     let timer_source = glib::timeout_add_local(Duration::from_millis(1000), move || {
         update_timer(&state_timer, &wid_timer, &upd_timer)
     });
-    state.timer_source = Some(timer_source);
+    state_rc.borrow_mut().timer_source = Some(timer_source);
 }
 
 fn start_metronome_break<F>(

@@ -2,6 +2,16 @@
 
 Mike’s Music Scroller is a simple practice companion for guitar players. Put your chords, lyrics, or guitar tab in the large text area, then use the song’s timestamps to keep the music and the part you are reading in sync.
 
+## Install on Linux
+
+From the project directory, run:
+
+```sh
+./install.sh
+```
+
+The installer builds the release version, places the application and bundled song library in your user data directory, and creates a desktop launcher in your application menu. It installs only for the current user and does not require administrator access. Rust/Cargo and the GTK 4 development libraries must be installed first.
+
 Most buttons are labeled with what they do, so this guide focuses on getting a song into the program and setting up its timestamps.
 
 ## Start with a song

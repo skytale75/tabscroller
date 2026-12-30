@@ -248,6 +248,22 @@ pub fn save_metronome_volume(config_path: &Path, volume: f32) -> std::io::Result
     save_config_value(config_path, "metronome_volume", &format!("{:.2}", clamped))
 }
 
+pub fn load_metronome_offset(config_path: &Path) -> i32 {
+    fs::read_to_string(config_path)
+        .ok()
+        .and_then(|content| parse_config_value(&content, "metronome_offset")?.parse::<i32>().ok())
+        .map(|offset| offset.clamp(-5, 5))
+        .unwrap_or(0)
+}
+
+pub fn save_metronome_offset(config_path: &Path, offset: i32) -> std::io::Result<()> {
+    save_config_value(
+        config_path,
+        "metronome_offset",
+        &offset.clamp(-5, 5).to_string(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
