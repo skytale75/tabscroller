@@ -640,7 +640,7 @@ fn build_ui(app: &Application) {
     let mp3_check = CheckButton::builder().label("Play MP3").active(true).build();
     mp3_box.append(&mp3_check);
 
-    let load_mp3_button = Button::builder().label("Load MP3").build();
+    let load_mp3_button = Button::builder().label("Import MP3").build();
     mp3_box.append(&load_mp3_button);
 
     let mp3_path_entry = Entry::builder()
@@ -1040,7 +1040,7 @@ fn build_ui(app: &Application) {
         reload(&state_rel2, &wid_rel2, &upd_rel2);
     });
 
-    // Load MP3
+    // Import MP3 into the current song folder and set the song's TRACK field.
     let state_mp3 = state.clone();
     let wid_mp3 = widgets.clone();
     load_mp3_button.connect_clicked(move |_| {
@@ -3145,7 +3145,7 @@ fn resolve_dialog_initial_folder(current_entry: &str) -> PathBuf {
 }
 
 fn load_mp3_dialog(state_rc: &Rc<RefCell<AppState>>, widgets: &Widgets) {
-    let dialog = FileDialog::builder().title("Select MP3 File").build();
+    let dialog = FileDialog::builder().title("Import MP3 File").build();
     let filter = FileFilter::new();
     filter.add_pattern("*.mp3");
     filter.set_name(Some("MP3 Files (*.mp3)"));
@@ -3160,15 +3160,49 @@ fn load_mp3_dialog(state_rc: &Rc<RefCell<AppState>>, widgets: &Widgets) {
     let wid_c = widgets.clone();
     dialog.open(Some(&widgets.window), gio::Cancellable::NONE, move |result| {
         if let Ok(file) = result {
-            if let Some(path) = file.path() {
-                wid_c.is_updating_mp3.set(true);
-                wid_c.mp3_path_entry.set_text(&path.to_string_lossy());
-                wid_c.is_updating_mp3.set(false);
-                apply_mp3_path_change(Some(path.clone()), &state_c, &wid_c);
-                println!("Loaded MP3: {:?}", path);
+            if let Some(source_path) = file.path() {
+                let app_dir = get_app_dir();
+                let destination_dir = state_c
+                    .borrow()
+                    .current_file_path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| app_dir.join("songs"));
+                let Some(file_name) = source_path.file_name() else {
+                    eprintln!("Cannot import MP3 without a filename: {:?}", source_path);
+                    return;
+                };
+                let destination_path = destination_dir.join(file_name);
+                let result = std::fs::create_dir_all(&destination_dir)
+                    .and_then(|_| std::fs::copy(&source_path, &destination_path));
+                match result {
+                    Ok(_) => {
+                        set_track_in_editor(&wid_c.text_buffer, &file_name.to_string_lossy());
+                        wid_c.is_updating_mp3.set(true);
+                        wid_c.mp3_path_entry.set_text(&destination_path.to_string_lossy());
+                        wid_c.is_updating_mp3.set(false);
+                        apply_mp3_path_change(Some(destination_path.clone()), &state_c, &wid_c);
+                        println!("Imported MP3 to: {:?}", destination_path);
+                    }
+                    Err(error) => eprintln!("Failed to import MP3 {:?}: {}", source_path, error),
+                }
             }
         }
     });
+}
+
+fn set_track_in_editor(buffer: &TextBuffer, file_name: &str) {
+    let content = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string();
+    let mut lines: Vec<String> = content.lines().map(str::to_owned).collect();
+    if let Some(track_line) = lines.iter_mut().find(|line| {
+        line.get(..6).map_or(false, |prefix| prefix.eq_ignore_ascii_case("TRACK:"))
+    }) {
+        *track_line = format!("TRACK: {}", file_name);
+    } else {
+        lines.push(format!("TRACK: {}", file_name));
+    }
+    buffer.set_text(&lines.join("\n"));
 }
 
 /// Opens a file chooser dialog for selecting an image file, defaulting to the same location as MP3s.
