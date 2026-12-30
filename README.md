@@ -2,21 +2,33 @@
 
 Mike’s Music Scroller is a simple practice companion for guitar players. Put your chords, lyrics, or guitar tab in the large text area, then use the song’s timestamps to keep the music and the part you are reading in sync.
 
-You do not need to know anything about programming to use it. Most buttons are labeled with what they do, so this guide focuses on getting a song into the program and setting up its timestamps.
+Most buttons are labeled with what they do, so this guide focuses on getting a song into the program and setting up its timestamps.
 
 ## Start with a song
 
-When the program opens, it shows a sample song. You can edit that text directly, or start a separate song with **New**. To open something you have already saved, choose **Open**.
+When the program opens, it shows a sample song providing you with more detailed instructions. To open something you have already saved, choose **Open**. To start a new file choose **NEW**.
 
 You can paste guitar tab straight into the text area: copy it from wherever you keep it, click in the large text area, and paste. You can also type or edit chords, lyrics, and notes there. The text uses a fixed-width font so the columns in guitar tab stay lined up. If you paste from a webpage and the spacing looks off, try copying from a plain text source.
 
 Use **Save** to save changes to the open song. Use **Save As** when you want to save a new copy or give it a new name. If you made a new song, save it before importing its MP3 so the program knows which song folder to use.
+
+## BPM
+
+You will have to either find the BPM of the song on your own or look it up on google. As of yet there is no tool to find the BPM of the track. You then fill in the BPM field and reload the file. 
+
+## Metronome
+
+If BPM is checked, you will get a metronome ticking at the correct beat. As of yet I have no way to adjust when the beat ticks, but I am working on it. If you uncheck the BPM it will stop, and there is an independent volume control for it.
 
 ## Add the song’s MP3
 
 Click **Import MP3**, choose the song’s MP3 file, and open it. The program copies the MP3 into the folder for the current song and fills in the `TRACK:` line in the text. The music path entry at the bottom shows the imported file. The MP3 is ready to play with the **Play MP3** checkbox enabled.
 
 Importing does not automatically save your song text. After importing, click **Save** so the new `TRACK:` line is kept with the song. If you have not opened or saved a song yet, the MP3 is copied into the program’s `songs` folder.
+
+# MP3 control
+
+Right now if you want to turn off the mp3 to practice independently, you uncheck it, then click the reload button, then the file will play without hte mp3. Same process to turn it back on.
 
 ## Make the text yours
 
@@ -33,12 +45,12 @@ TRACK: My Song.mp3
 TIME: 3:00
 
 [Intro 0:00]
-e|----------------|
-B|----------------|
+C        Em        D
+Here are some random lyrics.
 
 [Verse 0:30]
-e|----------------|
-B|----------------|
+C        Em   Em7    D
+Here are some more random lyrics
 
 [Chorus 1:05]
 ```
@@ -48,6 +60,9 @@ At 0:30, the program brings the Verse title and its tab into view; at 1:05, it b
 To add a time while practicing, start playback and put the cursor just before the section title’s closing `]`. Press **Ctrl+T**; the program inserts a space and the MP3’s current time, making a title such as `[Chorus 1:12]`. Save the song afterward.
 
 Press **Start/Stop** to begin or stop scrolling with playback. The timestamp markers tell the page when to move to the next part. You can also drag the timeline slider or use the rewind and fast-forward buttons to move around the song.
+
+## Looping
+There are two ways to loop in this program. One is to explicitly set the start and end time of the loop in the Loop Start: End: dialogues. The other is to turn on the "Section" button. The break dialogue gives you the option to add a space with a user defined number of beats based on the BPM of the track before each play through.
 
 ## Keyboard shortcuts
 
